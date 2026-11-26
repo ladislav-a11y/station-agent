@@ -127,14 +127,24 @@ class GridSourceTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([], 0, stdout=SAMPLE)
             self.assertGreater(len(Log4OMGridSource().fetch().candidates), 0)
 
+        base = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_path())]
         args, kwargs = run.call_args
-        self.assertEqual(args[0], [
-            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_path())
-        ])
-        self.assertEqual(kwargs["timeout"], 20)
+        # první čtení po startu smí Log4OM2 spustit
+        self.assertEqual(args[0], base + ["-StartIfNeeded"])
+        self.assertEqual(kwargs["timeout"], 90)
         self.assertEqual(kwargs["creationflags"], getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.assertEqual(kwargs["encoding"], "utf-8-sig")
         self.assertTrue(kwargs["capture_output"])
+
+    def test_later_reads_do_not_start_log4om(self):
+        with patch("station_agent.adapters.log4om_grid.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=SAMPLE)
+            source = Log4OMGridSource()
+            source.fetch()
+            source.fetch()
+        args, kwargs = run.call_args
+        self.assertNotIn("-StartIfNeeded", args[0])
+        self.assertEqual(kwargs["timeout"], 20)
 
     def test_onefile_uses_extraction_directory(self):
         source_path = helper_path()

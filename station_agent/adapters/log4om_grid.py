@@ -22,7 +22,9 @@ logger = logging.getLogger(__name__)
 _ERRORS = {
     "log4om_not_running": "Log4OM2 neběží.",
     "log4om_window_not_found": "Okno Log4OM2 není dostupné.",
-    "cluster_grid_not_found": "Tabulka clusteru Log4OM2 není dostupná. Otevřete ji v Log4OM2.",
+    "cluster_grid_not_found": "Tabulka clusteru Log4OM2 není dostupná. Přepněte v Log4OM2 na Cluster (F8).",
+    "log4om_starting": "Log4OM2 se spouští…",
+    "log4om_not_installed": "Log4OM2 jsem na tomto počítači nenašel.",
 }
 
 
@@ -123,13 +125,18 @@ def parse_grid(payload: str) -> GridSnapshot:
 class Log4OMGridSource:
     name = "log4om"
 
+    _start_attempted = False
+
     def fetch(self) -> GridSnapshot:
+        # po spuštění Station Agentu jednou povolíme i start Log4OM2
+        extra = [] if self._start_attempted else ["-StartIfNeeded"]
+        self._start_attempted = True
         try:
             result = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_path())],
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_path()), *extra],
                 capture_output=True,
                 encoding="utf-8-sig",
-                timeout=20,
+                timeout=90 if extra else 20,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 check=True,
                 stdin=subprocess.DEVNULL,
