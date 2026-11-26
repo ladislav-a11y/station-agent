@@ -29,8 +29,10 @@ def candidate_to_dict(candidate: Candidate) -> dict:
             else None
         ),
         "age_seconds": round(candidate.age_seconds, 1),
+        "last_seen": candidate.last_seen,
         "confirming_sources": sorted(candidate.confirming_sources),
         "spotters": sorted(candidate.spotters),
+        "reliability_pct": candidate.reliability_pct,
         "best_snr_db": candidate.best_snr_db,
         # Log4OM2-styl: reliabilita se odvozuje z počtu nezávislých
         # spotterů/potvrzení spotu (scoring.RELIABLE_SPOTTER_COUNT), ne z

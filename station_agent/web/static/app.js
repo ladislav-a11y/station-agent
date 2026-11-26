@@ -18,6 +18,7 @@ const state = {
   modes: new Set(MODE_ORDER),
   bands: new Set(BAND_ORDER),
   candidates: [],
+  reliabilityAscending: false,
   selected: null, // {callsign, freq_hz, mode} vybraného kandidáta pro NALADIT
   // Klíče kandidátů (callsign|freq_hz|mode), u kterých operátor tlačítkem
   // "Důvody skóre" rozbalil detail; nezávislé na výběru pro NALADIT.
@@ -73,6 +74,21 @@ function scoreClass(total) {
   if (total >= 70) return "score-high";
   if (total >= 40) return "score-mid";
   return "score-low";
+}
+
+function reliabilityClass(percent) {
+  if (percent >= 90) return "score-high";
+  if (percent >= 60) return "score-mid";
+  return "reliability-low";
+}
+
+function compareDisplayedCandidates(a, b) {
+  if (a.reliability_pct == null && b.reliability_pct != null) return 1;
+  if (b.reliability_pct == null && a.reliability_pct != null) return -1;
+  const direction = state.reliabilityAscending ? 1 : -1;
+  return direction * ((a.reliability_pct ?? 0) - (b.reliability_pct ?? 0))
+    || (b.score?.total ?? 0) - (a.score?.total ?? 0)
+    || b.last_seen - a.last_seen;
 }
 
 function fmtAge(seconds) {
@@ -198,13 +214,13 @@ function renderCandidates() {
   if (filtered.length === 0) {
     const tr = document.createElement("tr");
     tr.className = "empty-row";
-    tr.innerHTML = `<td colspan="11">Žádní kandidáti pro aktuální filtry.</td>`;
+    tr.innerHTML = `<td colspan="12">Žádní kandidáti pro aktuální filtry.</td>`;
     tbody.appendChild(tr);
     renderTuneControls();
     return;
   }
 
-  for (const c of filtered) {
+  for (const c of filtered.sort(compareDisplayedCandidates)) {
     const row = document.createElement("tr");
     const isSelected = sameCandidateKey(state.selected, c);
     const isExpanded = state.expandedDetails.has(candidateKey(c));
@@ -221,6 +237,7 @@ function renderCandidates() {
       .map((name) => `${friendlySourceName(name)} (${name})`)
       .join(", ");
     const scoreTotal = c.score ? c.score.total : 0;
+    const reliability = c.reliability_pct == null ? "?" : `${c.reliability_pct}%`;
     const potential = c.connection_potential == null ? "?" : `${c.connection_potential}/100`;
     const ageTooltip = `Spotting je staré ${fmtAgeDetailed(c.age_seconds)}`;
     const bearingTooltip = c.bearing_deg != null
@@ -237,6 +254,7 @@ function renderCandidates() {
       <td title="Druh modulace">${MODE_LABELS[c.mode] ?? c.mode}</td>
       <td title="${ageTooltip}">${fmtAge(c.age_seconds)}</td>
       <td title="Zdroje: ${sourcesFull}">${sourcesShort}</td>
+      <td><span class="score-badge ${reliabilityClass(c.reliability_pct)}" title="Počet nezávislých spotterů: ${c.spotters.length}">${reliability}</span></td>
       <td title="Priorita pro AUTO TUNE: ${scoreTotal}/100; teoretický index spojení: ${potential} (není pravděpodobnost QSO)"><span class="score-badge ${scoreClass(scoreTotal)}">${scoreTotal}</span><small style="display:block">spojení ${potential}</small></td>
       <td title="${bearingTooltip}">${bearing}</td>
       <td title="${rotatorTooltip}"><strong>${rotatorBearing}</strong></td>
@@ -256,7 +274,7 @@ function renderCandidates() {
       ? "spolehlivý spot (2+ nezávislí spotteři potvrdili)"
       : "nepotvrzený spot (méně než 2 nezávislí spotteři)";
     const reasonsDisplay = isExpanded ? "block" : "none";
-    reasonsRow.innerHTML = `<td colspan="11"><div class="candidate-detail" style="display:${reasonsDisplay}">
+    reasonsRow.innerHTML = `<td colspan="12"><div class="candidate-detail" style="display:${reasonsDisplay}">
       <div class="candidate-detail-reliability">Log4OM2 reliabilita: ${reliabilityText}</div>
       <div class="candidate-detail-sources">Zdroje: ${sourcesFull}</div>
       <div style="font-size: 0.85rem; margin-top: 0.3rem;"><strong>Rozpad skóre:</strong></div>
@@ -672,6 +690,14 @@ function renderTuneResult(text, isError) {
   el.textContent = text;
   el.className = "tune-result" + (isError ? " tune-error" : " tune-ok");
 }
+
+document.getElementById("reliability-sort").addEventListener("click", (event) => {
+  const button = event.currentTarget;
+  state.reliabilityAscending = !state.reliabilityAscending;
+  button.parentElement.setAttribute("aria-sort", state.reliabilityAscending ? "ascending" : "descending");
+  button.querySelector("span").textContent = state.reliabilityAscending ? "▲" : "▼";
+  renderCandidates();
+});
 
 document.getElementById("tune-button").addEventListener("click", async () => {
   const candidate = state.selected;

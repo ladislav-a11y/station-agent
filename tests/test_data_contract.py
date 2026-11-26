@@ -20,7 +20,7 @@ from station_agent.adapters.rbn import RBNAdapter, parse_rbn_line
 from station_agent.aggregator import attach_dxcc_and_bearing, group_spots_into_candidates
 from station_agent.config import DEFAULT_SCORING_WEIGHTS
 from station_agent.dxcc import PREFIX_TABLE
-from station_agent.models import Candidate
+from station_agent.models import Candidate, Spot
 from station_agent.scoring import DEFAULT_WEIGHTS, ScoringConfig, score_candidate
 from station_agent.web.serialization import candidate_to_dict
 
@@ -144,8 +144,10 @@ class CandidateSerializationContractTests(unittest.TestCase):
         "country",
         "dxcc",
         "age_seconds",
+        "last_seen",
         "confirming_sources",
         "spotters",
+        "reliability_pct",
         "best_snr_db",
         "bearing_deg",
         "distance_km",
@@ -170,6 +172,21 @@ class CandidateSerializationContractTests(unittest.TestCase):
         missing = self.REQUIRED_FIELDS - payload.keys()
         self.assertEqual(missing, set())
         self.assertEqual(set(payload["score"]["reasons"][0].keys()), {"factor", "points", "max_points", "detail"})
+
+    def test_reliability_percentage_uses_distinct_spotters(self):
+        for count, expected in [(0, None), (1, 50), (2, 75), (3, 88), (4, 94), (7, 99), (8, 100)]:
+            with self.subTest(count=count):
+                spots = [Spot("JA1XYZ", 14_195_000, "SSB", FIXED_NOW, "dx_cluster")]
+                for i in range(count):
+                    for source in ("dx_cluster", "dx_cluster_other"):
+                        spots.append(
+                            Spot("JA1XYZ", 14_195_000, "SSB", FIXED_NOW, source, spotter=f"OK1S{i}")
+                        )
+                candidate, = group_spots_into_candidates(spots)
+                payload = candidate_to_dict(candidate)
+                self.assertEqual(candidate.reliability_pct, expected)
+                self.assertEqual(payload["reliability_pct"], expected)
+                self.assertEqual(payload["last_seen"], FIXED_NOW)
 
 
 if __name__ == "__main__":

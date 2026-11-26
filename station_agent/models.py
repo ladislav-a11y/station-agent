@@ -86,6 +86,11 @@ class Candidate:
     connection_potential: int | None = None
 
     @property
+    def reliability_pct(self) -> int | None:
+        count = len(self.spotters)
+        return min(100, round(100 * (1 - 0.5 ** count))) if count else None
+
+    @property
     def age_seconds(self) -> float:
         return max(0.0, time.time() - self.last_seen)
 

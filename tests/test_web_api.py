@@ -117,6 +117,84 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("c.connection_potential", script.decode("utf-8"))
         self.assertIn("není pravděpodobnost", script.decode("utf-8"))
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the table sort regression")
+    def test_reliability_column_sorts_displayed_rows_only(self):
+        _, _, html = self._get("/")
+        page = html.decode("utf-8")
+        self.assertIn('aria-sort="descending"', page)
+        self.assertIn("Spolehlivost", page)
+        script_path = Path(server_module.STATIC_DIR) / "app.js"
+        scenario = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const elements = new Map();
+function element() {
+  return {
+    handlers: {},
+    classList: { add() {}, remove() {} },
+    addEventListener(name, handler) { this.handlers[name] = handler; },
+    querySelector() { return element(); },
+  };
+}
+const document = {
+  getElementById(id) {
+    if (id === "app-header") return null;
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  },
+  createElement: element,
+};
+const tbody = document.getElementById("candidates-body");
+Object.defineProperty(tbody, "innerHTML", { set() { tbody.rows = []; } });
+tbody.appendChild = (row) => tbody.rows.push(row);
+const sort = document.getElementById("reliability-sort");
+sort.parentElement = { setAttribute(name, value) { this[name] = value; } };
+const context = vm.createContext({
+  document,
+  window: element(),
+  StationAutotuneControls: { bind() {} },
+  StationSelectedScore: { resolveHeader: () => [] },
+  fetch: () => new Promise(() => {}),
+  setInterval() {},
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+vm.runInContext(`
+  state.candidates = [
+    ["UNKNOWN", null, 100, 200],
+    ["LOW", 50, 99, 200],
+    ["MIDOLD", 75, 80, 100],
+    ["MIDSCORE", 75, 79, 300],
+    ["MIDNEW", 75, 80, 100.01],
+    ["HIGH", 94, 10, 90],
+  ].map(([callsign, reliability_pct, total, last_seen]) => ({
+    callsign, reliability_pct, last_seen, score: { total, reasons: [] },
+    band: "20m", mode: "SSB", freq_hz: 14195000, freq_mhz: 14.195,
+    confirming_sources: [], spotters: [], age_seconds: 0,
+  }));
+  renderCandidates();
+`, context);
+const rows = () => tbody.rows.filter((row) => row.className === "candidate-row");
+const callsigns = () => rows().map((row) => row.innerHTML.match(/<strong>(.*?)<\/strong>/)[1]);
+assert.deepEqual(callsigns(), ["HIGH", "MIDNEW", "MIDOLD", "MIDSCORE", "LOW", "UNKNOWN"]);
+assert.match(rows()[0].innerHTML, /score-high" title="[^"]+">94%/);
+assert.match(rows()[1].innerHTML, /score-mid" title="[^"]+">75%/);
+assert.match(rows()[4].innerHTML, /reliability-low" title="[^"]+">50%/);
+assert.match(rows()[5].innerHTML, /reliability-low" title="[^"]+">\?/);
+sort.handlers.click({ currentTarget: sort });
+assert.equal(sort.parentElement["aria-sort"], "ascending");
+assert.deepEqual(callsigns(), ["LOW", "MIDNEW", "MIDOLD", "MIDSCORE", "HIGH", "UNKNOWN"]);
+assert.equal(
+  vm.runInContext('state.candidates.map(c => c.callsign).join(",")', context),
+  "UNKNOWN,LOW,MIDOLD,MIDSCORE,MIDNEW,HIGH",
+);
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", scenario, str(script_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_gui_has_visible_shutdown_button_wired_to_shutdown_endpoint(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
