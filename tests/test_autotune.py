@@ -8,7 +8,9 @@ from station_agent.models import Candidate, RigState, ScoreResult
 from station_agent.rig.mock_rig import MockRig
 
 
-def make_candidate(callsign: str, score: int, band: str = "20m", mode: str = "SSB") -> Candidate:
+def make_candidate(
+    callsign: str, score: int, band: str = "20m", mode: str = "SSB", *, confirmations: int = 1
+) -> Candidate:
     now = time.time()
     return Candidate(
         callsign=callsign,
@@ -17,6 +19,7 @@ def make_candidate(callsign: str, score: int, band: str = "20m", mode: str = "SS
         band=band,
         first_seen=now,
         last_seen=now,
+        spotters={f"SPOTTER{i}" for i in range(confirmations)},
         score=ScoreResult(total=score, reasons=[]),
     )
 
@@ -82,8 +85,25 @@ class AutoTuneEngineTests(unittest.TestCase):
     def test_no_eligible_candidate(self):
         cfg = AutoTuneConfig(enabled=True, hold=False)
         engine = AutoTuneEngine(cfg, min_score=80)
-        decision = engine.decide([make_candidate("OK1ABC", 40)], current=None)
+        decision = engine.decide([make_candidate("OK1ABC", 100, confirmations=2)], current=None)
         self.assertEqual(decision.action, "NONE")
+        self.assertIn("minimální Reliability 80 %", decision.reason)
+
+    def test_unknown_reliability_never_tunes_even_at_zero_threshold(self):
+        engine = AutoTuneEngine(AutoTuneConfig(enabled=True), min_score=0)
+        decision = engine.decide([make_candidate("OK1ABC", 100, confirmations=0)], current=None)
+        self.assertEqual(decision.action, "NONE")
+
+    def test_reliability_wins_over_score_then_score_and_freshness_break_ties(self):
+        engine = AutoTuneEngine(AutoTuneConfig(enabled=True), min_score=50)
+        best = make_candidate("W1AW", 70, confirmations=2)
+        older = make_candidate("OK1ABC", 70, confirmations=2)
+        lower_score = make_candidate("ZS6DEF", 60, confirmations=2)
+        lower_reliability = make_candidate("JA1XYZ", 100)
+        older.last_seen = best.last_seen - 1
+        lower_score.last_seen = best.last_seen + 1
+        decision = engine.decide([older, lower_score, lower_reliability, best], current=None)
+        self.assertIs(decision.candidate, best)
 
     def test_tunes_when_no_current_station(self):
         cfg = AutoTuneConfig(enabled=True, hold=False)
@@ -110,13 +130,17 @@ class AutoTuneEngineTests(unittest.TestCase):
         self.assertEqual(decision.action, "NONE")
         self.assertIn("doba držení", decision.reason)
 
-    def test_insufficient_score_delta_blocks_switch(self):
+    def test_insufficient_reliability_delta_blocks_switch(self):
         cfg = AutoTuneConfig(enabled=True, hold=False, min_hold_seconds=0, min_score_delta=20)
         engine = AutoTuneEngine(cfg, min_score=50)
         now = time.time()
-        current = RigState(freq_hz=14_195_000, mode="SSB", tuned_at=now - 600, callsign="W1AW", score=70)
-        decision = engine.decide([make_candidate("OK1ABC", 80)], current=current, now=now)  # delta=10 < 20
+        current = RigState(
+            freq_hz=14_195_000, mode="SSB", tuned_at=now - 600,
+            callsign="W1AW", score=10, reliability_pct=75,
+        )
+        decision = engine.decide([make_candidate("OK1ABC", 100, confirmations=3)], current=current, now=now)
         self.assertEqual(decision.action, "NONE")
+        self.assertIn("rozdíl Reliability 13 p. b.", decision.reason)
 
     def test_disallowed_mode_and_band_candidate_never_selected_even_with_higher_score(self):
         """Regrese pro bug z praktického GUI testu: CW vypnuté, 40m vypnuté,
@@ -125,7 +149,7 @@ class AutoTuneEngineTests(unittest.TestCase):
         kandidáta, ne kandidáta s absolutně nejvyšším skóre."""
         cfg = AutoTuneConfig(enabled=True, hold=False)
         engine = AutoTuneEngine(cfg, min_score=50)
-        forbidden = make_candidate("ZS6DEF", 95, band="40m", mode="CW")
+        forbidden = make_candidate("ZS6DEF", 95, band="40m", mode="CW", confirmations=3)
         best_allowed = make_candidate("OK1ABC", 80, band="20m", mode="SSB")
         worse_allowed = make_candidate("W1AW", 60, band="15m", mode="FT8")
 
@@ -150,7 +174,10 @@ class AutoTuneEngineTests(unittest.TestCase):
         now = time.time()
         # Rig je právě teď naladěný na 7.030 MHz CW (40m) -- operátor to
         # před chvílí vypnul v GUI.
-        current = RigState(freq_hz=7_030_000, mode="CW", tuned_at=now - 5, callsign="ZS6DEF", score=95)
+        current = RigState(
+            freq_hz=7_030_000, mode="CW", tuned_at=now - 5,
+            callsign="ZS6DEF", score=95, reliability_pct=94,
+        )
         best_allowed = make_candidate("OK1ABC", 60, band="20m", mode="SSB")
 
         decision = engine.decide(
@@ -184,12 +211,15 @@ class AutoTuneEngineTests(unittest.TestCase):
         self.assertEqual(decision.action, "NONE")
         self.assertIn("doba držení", decision.reason)
 
-    def test_sufficient_score_delta_after_hold_time_tunes(self):
-        cfg = AutoTuneConfig(enabled=True, hold=False, min_hold_seconds=100, min_score_delta=10)
+    def test_reliability_delta_at_threshold_after_hold_time_tunes(self):
+        cfg = AutoTuneConfig(enabled=True, hold=False, min_hold_seconds=100, min_score_delta=25)
         engine = AutoTuneEngine(cfg, min_score=50)
         now = time.time()
-        current = RigState(freq_hz=14_195_000, mode="SSB", tuned_at=now - 600, callsign="W1AW", score=70)
-        decision = engine.decide([make_candidate("OK1ABC", 90)], current=current, now=now)
+        current = RigState(
+            freq_hz=14_195_000, mode="SSB", tuned_at=now - 600,
+            callsign="W1AW", score=90, reliability_pct=50,
+        )
+        decision = engine.decide([make_candidate("OK1ABC", 10, confirmations=2)], current=current, now=now)
         self.assertEqual(decision.action, "TUNE")
         self.assertEqual(decision.candidate.callsign, "OK1ABC")
 
@@ -208,6 +238,7 @@ class ApplyDecisionTests(unittest.TestCase):
         self.assertEqual(rig.get_frequency(), 14_195_000)
         self.assertEqual(rig.get_mode(), "FT8")
         self.assertEqual(new_state.callsign, "OK1ABC")
+        self.assertEqual(new_state.reliability_pct, 50)
         history = db.autotune_history()
         self.assertEqual(len(history), 1)
         self.assertEqual(history[0]["callsign"], "OK1ABC")

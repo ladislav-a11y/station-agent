@@ -107,3 +107,4 @@ class RigState:
     country: str | None = None
     bearing_deg: float | None = None
     distance_km: float | None = None
+    reliability_pct: int | None = None

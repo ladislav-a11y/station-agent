@@ -1,16 +1,51 @@
 from __future__ import annotations
 
+import io
+import json
 import unittest
+from unittest.mock import patch
 
 from station_agent.propagation import (
     PropagationContext,
     PropagationService,
+    SOLAR_WIND_SPEED_URL,
     _latest_numeric,
     calculate_band_quality,
 )
 
 
 class PropagationTests(unittest.TestCase):
+    def test_wind_payloads_and_failures_preserve_kp_sfi_and_band_quality(self):
+        now = 1_700_000_000.0
+        quality, _ = calculate_band_quality(0.7, 87.0, "JN79FG", now)
+        for payload, expected in (
+            ([{"proton_speed": 326, "time_tag": "2026-11-26T10:45:00Z"}], 326),
+            ({"WindSpeed": "327.4"}, 327.4),
+            ({"WindSpeed": "NaN"}, None),
+            (OSError("offline"), None),
+        ):
+            with self.subTest(payload=payload):
+                def urlopen(request, *, timeout):
+                    result = {
+                        "https://example.test/kp": [{"Kp": 0.7}],
+                        "https://example.test/sfi": [{"flux": 87.0}],
+                        SOLAR_WIND_SPEED_URL: payload,
+                    }[request.full_url]
+                    if isinstance(result, OSError):
+                        raise result
+                    return io.BytesIO(json.dumps(result).encode("utf-8"))
+
+                service = PropagationService(
+                    "JN79FG", kp_url="https://example.test/kp", sfi_url="https://example.test/sfi",
+                )
+                with patch("station_agent.propagation.urllib.request.urlopen", side_effect=urlopen):
+                    context = service.refresh_if_due(now)
+                self.assertTrue(service.verified)
+                self.assertIsNone(service.last_error)
+                self.assertEqual((context.kp, context.solar_flux), (0.7, 87.0))
+                self.assertEqual(context.solar_wind_speed_km_s, expected)
+                self.assertEqual(context.band_quality, quality)
+
     def test_current_noaa_dict_payload_accepts_capitalized_kp_key(self):
         rows = [
             {"time_tag": "2026-08-31T12:00:00", "Kp": 2.0},

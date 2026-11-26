@@ -23,7 +23,7 @@ Pravidla (v tomto pořadí):
     zahodí -- toto filtrování dělá primárně aggregator (viz aggregator.py),
     ale engine ho vynucuje i sám (defense-in-depth), aby výběr AUTO TUNE
     nikdy nezávisel jen na tom, že mu volající předá už filtrovaný seznam.
-3. Žádný kandidát nedosahuje min_score -> NONE.
+3. Žádný kandidát se známou Reliability nedosahuje min_score -> NONE.
 4. Rig není naladěn na nic konkrétního -> přeladit na nejlepšího kandidáta.
 4b. Aktuální mód/pásmo riggu už neodpovídá aktivním filtrům (operátor je
     za běhu vypnul) -> přeladit na nejlepšího kandidáta bez ohledu na
@@ -31,7 +31,7 @@ Pravidla (v tomto pořadí):
     zakázaném módu/pásmu jen proto, že přeladění by "nestálo za to".
 5. Nejlepší kandidát == aktuální stanice -> NONE.
 6. Doba na aktuální stanici < min_hold_seconds -> NONE.
-7. (nejlepší.score - aktuální.score) < min_score_delta -> NONE.
+7. Zlepšení Reliability v procentních bodech < min_score_delta -> NONE.
 8. Jinak -> TUNE na nejlepšího kandidáta.
 """
 
@@ -82,20 +82,30 @@ class AutoTuneEngine:
         if allowed_bands is not None:
             candidates = [c for c in candidates if c.band in allowed_bands]
 
-        eligible = [c for c in candidates if c.score and c.score.total >= self.min_score]
+        eligible = []
+        for candidate in candidates:
+            reliability = candidate.reliability_pct
+            if reliability is not None and reliability >= self.min_score:
+                eligible.append((reliability, candidate))
         if not eligible:
             return TuneDecision(
-                "NONE", None, f"žádný kandidát nedosahuje min_score={self.min_score}"
+                "NONE", None, f"žádný kandidát nedosahuje minimální Reliability {self.min_score} %"
             )
-        eligible.sort(key=lambda c: c.score.total, reverse=True)
-        best = eligible[0]
+        best_reliability, best = max(
+            eligible,
+            key=lambda entry: (
+                entry[0],
+                entry[1].score.total if entry[1].score else -1,
+                entry[1].last_seen,
+            ),
+        )
 
         if current is None or current.callsign is None:
             return TuneDecision(
                 "TUNE",
                 best,
                 f"rig není naladěn na žádnou konkrétní stanici, ladím na {best.callsign} "
-                f"(score {best.score.total})",
+                f"(Reliability {best_reliability} %)",
             )
 
         current_band = freq_to_band(current.freq_hz)
@@ -108,12 +118,13 @@ class AutoTuneEngine:
                 best,
                 f"aktuální stanice {current.callsign} ({current.mode}, {current_band}) už "
                 f"neodpovídá aktivním filtrům módů/pásem, ladím na {best.callsign} "
-                f"(score {best.score.total})",
+                f"(Reliability {best_reliability} %)",
             )
 
         if best.callsign == current.callsign:
             return TuneDecision(
-                "NONE", None, f"aktuální stanice {current.callsign} je již nejlepší kandidát"
+                "NONE", None, f"aktuální stanice {current.callsign} je již nejlepší kandidát "
+                f"(Reliability {best_reliability} %)"
             )
 
         held_for = now - current.tuned_at
@@ -125,20 +136,20 @@ class AutoTuneEngine:
                 f"({held_for:.0f}s / {self.cfg.min_hold_seconds:.0f}s)",
             )
 
-        current_score = current.score if current.score is not None else 0
-        delta = best.score.total - current_score
+        current_reliability = current.reliability_pct
+        delta = best_reliability - (current_reliability or 0)
         if delta < self.cfg.min_score_delta:
             return TuneDecision(
                 "NONE",
                 None,
-                f"rozdíl skóre {delta} nedosahuje min_score_delta={self.cfg.min_score_delta}",
+                f"rozdíl Reliability {delta} p. b. nedosahuje minima {self.cfg.min_score_delta:g} p. b.",
             )
 
+        current_label = "?" if current_reliability is None else f"{current_reliability} %"
         return TuneDecision(
             "TUNE",
             best,
-            f"přeladění na {best.callsign} (score {best.score.total} vs. aktuální "
-            f"{current_score}, delta {delta})",
+            f"přeladění na {best.callsign} (Reliability {best_reliability} %, aktuální {current_label})",
         )
 
 
@@ -187,4 +198,5 @@ def apply_decision(
         country=candidate.country,
         bearing_deg=candidate.bearing_deg,
         distance_km=candidate.distance_km,
+        reliability_pct=candidate.reliability_pct,
     )

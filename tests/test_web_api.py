@@ -110,19 +110,23 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("css", content_type)
 
-    def test_connection_potential_is_labeled_as_index_not_probability(self):
+    def test_candidate_table_shows_reliability_and_keeps_score_details(self):
         _, _, html = self._get("/")
         _, _, script = self._get("/app.js")
-        self.assertIn("Teoretický index spojení", html.decode("utf-8"))
-        self.assertIn("c.connection_potential", script.decode("utf-8"))
-        self.assertIn("není pravděpodobnost", script.decode("utf-8"))
+        page = html.decode("utf-8")
+        javascript = script.decode("utf-8")
+        self.assertNotIn("Priorita / spojení", page)
+        self.assertNotIn("c.connection_potential", javascript)
+        self.assertIn("Důvody skóre", javascript)
+        self.assertIn("Min. Reliability (%)", page)
+        self.assertIn("Min. zlepšení Reliability (p. b.)", page)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the table sort regression")
     def test_reliability_column_sorts_displayed_rows_only(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
         self.assertIn('aria-sort="descending"', page)
-        self.assertIn("Spolehlivost", page)
+        self.assertIn('>Reliability<span aria-hidden="true"></span></button>', page)
         script_path = Path(server_module.STATIC_DIR) / "app.js"
         scenario = r"""
 const assert = require("node:assert/strict");
@@ -734,7 +738,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         context = PropagationContext(
             kp=4.0, solar_flux=130.0, observed_at=1_700_000_000.0,
             source="NOAA fixture", qth_locator="JN79FG",
-            band_quality={"20m": 0.5}, explanation="fixture",
+            band_quality={"20m": 0.5}, explanation="fixture", solar_wind_speed_km_s=326,
         )
 
         class FixturePropagationService:
@@ -747,6 +751,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertEqual(status, 200)
         propagation = json.loads(body)["propagation"]
         self.assertEqual(propagation["kp"], 4.0)
+        self.assertEqual(propagation["solar_wind_speed_km_s"], 326)
         self.assertTrue(propagation["verified"])
         self.assertEqual(propagation["status"], "verified")
 
@@ -760,6 +765,8 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertIn("renderPropagation(status)", script)
         self.assertIn("`Kp: ${p.kp.toFixed(1)}", script)
         self.assertIn("p.solar_flux.toFixed(1)", script)
+        self.assertIn("p.solar_wind_speed_km_s == null", script)
+        self.assertIn(" · vítr ${wind}", script)
         self.assertIn("Object.entries(p.band_quality || {})", script)
 
     def test_status_marks_failed_propagation_source_as_unverified(self):
@@ -777,6 +784,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertEqual(propagation["error"], "OSError: offline")
         self.assertIsNone(propagation["kp"])
         self.assertIsNone(propagation["solar_flux"])
+        self.assertIsNone(propagation["solar_wind_speed_km_s"])
         self.assertEqual(propagation["band_quality"], {})
 
     def test_notifications_endpoint_reports_logged_band_openings(self):

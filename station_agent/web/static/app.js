@@ -214,7 +214,7 @@ function renderCandidates() {
   if (filtered.length === 0) {
     const tr = document.createElement("tr");
     tr.className = "empty-row";
-    tr.innerHTML = `<td colspan="12">Žádní kandidáti pro aktuální filtry.</td>`;
+    tr.innerHTML = `<td colspan="11">Žádní kandidáti pro aktuální filtry.</td>`;
     tbody.appendChild(tr);
     renderTuneControls();
     return;
@@ -236,9 +236,7 @@ function renderCandidates() {
     const sourcesFull = c.confirming_sources
       .map((name) => `${friendlySourceName(name)} (${name})`)
       .join(", ");
-    const scoreTotal = c.score ? c.score.total : 0;
     const reliability = c.reliability_pct == null ? "?" : `${c.reliability_pct}%`;
-    const potential = c.connection_potential == null ? "?" : `${c.connection_potential}/100`;
     const ageTooltip = `Spotting je staré ${fmtAgeDetailed(c.age_seconds)}`;
     const bearingTooltip = c.bearing_deg != null
       ? `Skutečný azimut: ${c.bearing_deg}°`
@@ -255,7 +253,6 @@ function renderCandidates() {
       <td title="${ageTooltip}">${fmtAge(c.age_seconds)}</td>
       <td title="Zdroje: ${sourcesFull}">${sourcesShort}</td>
       <td><span class="score-badge ${reliabilityClass(c.reliability_pct)}" title="Počet nezávislých spotterů: ${c.spotters.length}">${reliability}</span></td>
-      <td title="Priorita pro AUTO TUNE: ${scoreTotal}/100; teoretický index spojení: ${potential} (není pravděpodobnost QSO)"><span class="score-badge ${scoreClass(scoreTotal)}">${scoreTotal}</span><small style="display:block">spojení ${potential}</small></td>
       <td title="${bearingTooltip}">${bearing}</td>
       <td title="${rotatorTooltip}"><strong>${rotatorBearing}</strong></td>
       <td>${distance}</td>
@@ -274,10 +271,10 @@ function renderCandidates() {
       ? "spolehlivý spot (2+ nezávislí spotteři potvrdili)"
       : "nepotvrzený spot (méně než 2 nezávislí spotteři)";
     const reasonsDisplay = isExpanded ? "block" : "none";
-    reasonsRow.innerHTML = `<td colspan="12"><div class="candidate-detail" style="display:${reasonsDisplay}">
+    reasonsRow.innerHTML = `<td colspan="11"><div class="candidate-detail" style="display:${reasonsDisplay}">
       <div class="candidate-detail-reliability">Log4OM2 reliabilita: ${reliabilityText}</div>
       <div class="candidate-detail-sources">Zdroje: ${sourcesFull}</div>
-      <div style="font-size: 0.85rem; margin-top: 0.3rem;"><strong>Rozpad skóre:</strong></div>
+      <div style="font-size: 0.85rem; margin-top: 0.3rem;"><strong>Rozpad skóre (${c.score ? `${c.score.total}/100` : "?"})</strong></div>
       <ul class="reasons-list">${reasons}</ul>
     </div></td>`;
     tbody.appendChild(reasonsRow);
@@ -398,13 +395,15 @@ function fmtObservedAge(observedAt) {
 function renderPropagation(status) {
   const el = document.getElementById("propagation-status");
   const p = status.propagation || {};
+  const wind = p.solar_wind_speed_km_s == null ? "?" : `${Math.round(p.solar_wind_speed_km_s)} km/s`;
   // Hlavička: krátký kontrolní indikátor se stavem a stářím ověření.
   if (!p.verified || p.kp == null) {
-    el.textContent = "! Kp: neověřeno";
+    el.textContent = "! Kp: neověřeno · vítr ?";
     el.title = p.error ? `Zdroj selhal: ${p.error}` : "Propagační data nejsou ověřena; model se nepoužívá.";
   } else {
     el.textContent = "● " + `Kp: ${p.kp.toFixed(1)}`
       + (p.solar_flux == null ? "" : ` · SFI ${p.solar_flux.toFixed(1)}`)
+      + ` · vítr ${wind}`
       + ` · ${fmtObservedAge(p.observed_at)}`;
     el.title = `Zdroj: ${p.source || "neznámý"}`;
   }
@@ -695,7 +694,6 @@ document.getElementById("reliability-sort").addEventListener("click", (event) =>
   const button = event.currentTarget;
   state.reliabilityAscending = !state.reliabilityAscending;
   button.parentElement.setAttribute("aria-sort", state.reliabilityAscending ? "ascending" : "descending");
-  button.querySelector("span").textContent = state.reliabilityAscending ? "▲" : "▼";
   renderCandidates();
 });
 

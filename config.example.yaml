@@ -53,6 +53,7 @@ modes:
   - "OTHER_DIGITAL"
 
 scoring:
+  # Minimální Reliability kandidáta pro AUTO TUNE v procentech.
   min_score: 60
   # Spoty starší než tento počet minut se do scoringu nezapočítávají.
   spot_max_age_minutes: 15
@@ -82,8 +83,7 @@ autotune:
   # Minimální doba (s), po kterou musí rig zůstat na aktuální stanici,
   # než se vůbec zvažuje přeladění.
   min_hold_seconds: 120
-  # Nový kandidát musí mít skóre minimálně o tolik bodů vyšší než aktuální
-  # stanice, jinak se nepřelaďuje (zabraňuje "cukání" mezi podobnými spoty).
+  # Minimální zlepšení Reliability proti aktuální stanici v procentních bodech.
   min_score_delta: 8
 
 sources:

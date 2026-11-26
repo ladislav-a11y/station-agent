@@ -96,6 +96,7 @@ def _build_status(app_state: AppState) -> dict:
                 "error": propagation_error,
                 "kp": propagation.kp if propagation else None,
                 "solar_flux": propagation.solar_flux if propagation else None,
+                "solar_wind_speed_km_s": propagation.solar_wind_speed_km_s if propagation else None,
                 "observed_at": propagation.observed_at if propagation else None,
                 "source": propagation.source if propagation else None,
                 "qth_locator": propagation.qth_locator if propagation else None,

@@ -16,6 +16,7 @@ def candidate(callsign="OK1ABC", mode="SSB", freq_hz=14_195_000):
         band="20m",
         first_seen=1.0,
         last_seen=1.0,
+        spotters={"OK1SPOT"},
         score=ScoreResult(total=90),
     )
 

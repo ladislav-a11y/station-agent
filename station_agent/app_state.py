@@ -162,14 +162,10 @@ class AppState:
         now: float | None = None,
         propagation=None,
     ) -> None:
-        """Skóre aktuálně naladěné stanice nesmí zůstat zamrzlé na hodnotě
-        z okamžiku výběru (viz autotune.apply_decision) -- AutoTuneEngine.decide()
-        ho v kroku 7 porovnává s průběžně přepočítávanými kandidáty (delta
-        vs. min_score_delta), takže musí být stejně čerstvé jako u ostatních
-        -- jinak by naladěná stanice mohla vypadat uměle lepší/horší, než
-        ve skutečnosti je, a AUTO TUNE by se podle toho rozhodoval špatně.
-        Pokud stanice z běžného seznamu zmizí, uchová se její poslední
-        kandidátní snapshot a při každé další obnově se znovu ohodnotí.
+        """Obnoví skóre pro GUI a Reliability pro rozhodování AUTO TUNE.
+
+        Když stanice ze seznamu zmizí, použije se poslední známá Reliability
+        a skóre se dál přepočítává z posledního snapshotu.
         """
         state = self.current_rig_state
         if state is None or state.callsign is None:
@@ -187,6 +183,7 @@ class AppState:
         if match is not None:
             self._current_candidate = match
             state.score = match.score.total if match.score else None
+            state.reliability_pct = match.reliability_pct
             return
 
         snapshot = self._current_candidate

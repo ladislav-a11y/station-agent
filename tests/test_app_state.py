@@ -282,7 +282,7 @@ class CurrentStationScoreFreshnessTests(unittest.TestCase):
         app_state.aggregator.close()
         app_state.db.close()
 
-    def test_score_drop_changes_best_candidate(self):
+    def test_reliability_drop_changes_best_candidate(self):
         app_state = build_app_state()
         app_state.config.autotune.enabled = True
         app_state.config.autotune.min_hold_seconds = 0
@@ -291,6 +291,7 @@ class CurrentStationScoreFreshnessTests(unittest.TestCase):
         current = Candidate(
             callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
             first_seen=1000.0, last_seen=1000.0, score=ScoreResult(total=90, reasons=[]),
+            spotters={"A", "B", "C"},
         )
         app_state.current_rig_state = RigState(
             freq_hz=current.freq_hz, mode=current.mode, tuned_at=1000.0,
@@ -300,26 +301,25 @@ class CurrentStationScoreFreshnessTests(unittest.TestCase):
         refreshed_current = Candidate(
             callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
             first_seen=1000.0, last_seen=2200.0,
-            score=ScoreResult(total=40, reasons=[]),
+            score=ScoreResult(total=90, reasons=[]), spotters={"A"},
         )
         challenger = Candidate(
             callsign="W1AW", freq_hz=14_200_000, mode="SSB", band="20m",
             first_seen=2200.0, last_seen=2200.0,
-            score=ScoreResult(total=60, reasons=[]),
+            score=ScoreResult(total=60, reasons=[]), spotters={"A", "B"},
         )
 
         app_state._sync_current_score([challenger, refreshed_current], now=2200.0)
         app_state.latest_candidates = [challenger, refreshed_current]
-        rescored_current = app_state.current_rig_state.score
+        self.assertEqual(app_state.current_rig_state.reliability_pct, 50)
         decision = app_state.run_autotune_cycle(now=2200.0)
 
-        self.assertLess(rescored_current, 60)
         self.assertEqual(decision.action, "TUNE")
         self.assertEqual(decision.candidate.callsign, "W1AW")
         app_state.aggregator.close()
         app_state.db.close()
 
-    def test_disappeared_current_station_remains_in_score_comparison(self):
+    def test_disappeared_current_station_retains_last_reliability(self):
         app_state = build_app_state()
         app_state.config.autotune.enabled = True
         app_state.config.autotune.min_hold_seconds = 0
@@ -328,6 +328,7 @@ class CurrentStationScoreFreshnessTests(unittest.TestCase):
         current = Candidate(
             callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
             first_seen=1000.0, last_seen=1000.0, score=ScoreResult(total=80, reasons=[]),
+            spotters={"A"},
         )
         app_state.current_rig_state = RigState(
             freq_hz=current.freq_hz, mode=current.mode, tuned_at=1000.0,
@@ -337,17 +338,16 @@ class CurrentStationScoreFreshnessTests(unittest.TestCase):
         challenger = Candidate(
             callsign="W1AW", freq_hz=14_200_000, mode="SSB", band="20m",
             first_seen=1010.0, last_seen=1010.0,
-            score=ScoreResult(total=81, reasons=[]),
+            score=ScoreResult(total=81, reasons=[]), spotters={"A", "B"},
         )
 
         app_state._sync_current_score([challenger], now=1010.0)
         app_state.latest_candidates = [challenger]
-        refreshed_score = app_state.current_rig_state.score
+        self.assertEqual(app_state.current_rig_state.reliability_pct, 50)
         decision = app_state.run_autotune_cycle(now=1010.0)
 
-        self.assertIsNotNone(refreshed_score)
         self.assertEqual(decision.action, "NONE")
-        self.assertIn("min_score_delta", decision.reason)
+        self.assertIn("rozdíl Reliability 25 p. b.", decision.reason)
         app_state.aggregator.close()
         app_state.db.close()
 

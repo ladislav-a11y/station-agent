@@ -10,6 +10,7 @@ import time
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http.client import HTTPException
 
 from station_agent.bearing import maidenhead_to_latlon
 
@@ -17,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json"
 DEFAULT_SFI_URL = "https://services.swpc.noaa.gov/json/f107_cm_flux.json"
+SOLAR_WIND_SPEED_URL = "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json"
 
 
 @dataclass(frozen=True)
@@ -28,6 +30,7 @@ class PropagationContext:
     qth_locator: str | None = None
     band_quality: dict[str, float] = field(default_factory=dict)
     explanation: str = ""
+    solar_wind_speed_km_s: float | None = None
 
     @property
     def age_seconds(self) -> float:
@@ -113,8 +116,8 @@ def fetch_noaa_context(
     qth_locator: str | None = None,
     now: float | None = None,
 ) -> PropagationContext:
-    """Fetch current NOAA data; network errors are propagated, never faked."""
-    def load(url: str) -> list:
+    """Fetch required Kp and SFI and optional solar wind speed."""
+    def load(url: str) -> list | dict:
         request = urllib.request.Request(url, headers={"User-Agent": "station-agent/1.0"})
         with urllib.request.urlopen(request, timeout=timeout_s) as response:
             return json.loads(response.read().decode("utf-8"))
@@ -125,11 +128,25 @@ def fetch_noaa_context(
     sfi = _latest_numeric(sfi_rows, ("f10.7", "flux", "adjusted_flux", "solar_flux"))
     if kp is None or sfi is None:
         raise ValueError("NOAA response neobsahuje číselné Kp a SFI")
+
+    wind_speed = None
+    try:
+        wind_rows = load(SOLAR_WIND_SPEED_URL)
+        if isinstance(wind_rows, dict):
+            wind_rows = [wind_rows]
+        if isinstance(wind_rows, list):
+            speed = _latest_numeric(wind_rows, ("proton_speed", "WindSpeed"))
+            if speed is not None and math.isfinite(speed) and speed >= 0:
+                wind_speed = speed
+    except (OSError, HTTPException, ValueError, OverflowError) as exc:
+        logger.warning("NOAA solar wind speed unavailable: %s", exc)
+
     observed_at = time.time() if now is None else now
     band_quality, explanation = calculate_band_quality(kp, sfi, qth_locator, observed_at)
     return PropagationContext(
         kp=kp, solar_flux=sfi, observed_at=observed_at, source="NOAA SWPC",
         qth_locator=qth_locator, band_quality=band_quality, explanation=explanation,
+        solar_wind_speed_km_s=wind_speed,
     )
 
 

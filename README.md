@@ -389,8 +389,8 @@ Kanonickou runtime konfigurací checkoutu je ignorovaný `config.yaml` v kořeni
 projektu. Vytvoř ho jednou z [config.example.yaml](config.example.yaml); example
 je pouze veřejná šablona bez tajných hodnot a aplikace na něj sama nepřepíná.
 Obsahuje QTH (locator nebo
-lat/lon), `rigctld` host/port, povolená pásma a módy, minimální skóre,
-AUTO TUNE, HOLD, minimální dobu držení, požadovaný rozdíl skóre a (pending)
+lat/lon), `rigctld` host/port, povolená pásma a módy, minimální Reliability
+pro AUTO TUNE, HOLD, minimální dobu držení, požadované zlepšení Reliability a (pending)
 Log4OM2 endpoint.
 
 ## Historie QSO, předvolby a notifikace
@@ -407,13 +407,13 @@ vybraného kandidáta, a to ve dvou podobách:
 - **`AUTO TUNE: <callsign> <skóre>`** (po ručním NALADIT `Naladěno: ...`) --
   stanice, kterou AUTO TUNE (nebo NALADIT) skutečně vybral a na kterou je rig
   naladěný. Skóre je `rig.score` z `/api/status`: tutéž hodnotu backend
-  přepočítává při každé obnově kandidátů (`app_state._sync_current_score`) a
-  AUTO TUNE ji používá při porovnávání s ostatními kandidáty, GUI ji tedy
-  jen zobrazuje. Položka se aktualizuje s každým refreshem statusu (5 s) i
+  přepočítává při každé obnově kandidátů (`app_state._sync_current_score`).
+  AUTO TUNE vybírá podle Reliability, při shodě podle skóre a poté čerstvosti.
+  Položka se aktualizuje s každým refreshem statusu (5 s) i
   hned po NALADIT / změně režimu AUTO TUNE.
 - **`Vybraný kandidát: <callsign> <skóre>`** -- kandidát označený kliknutím
   na řádek v tabulce Kandidáti; skóre je `score.total` z `/api/candidates`
-  (stejný zdroj jako sloupec Skóre) a mění se spolu s tabulkou. Po zrušení
+  (stejný zdroj jako Důvody skóre) a mění se spolu s tabulkou. Po zrušení
   označení, po NALADIT nebo po zapnutí AUTO TUNE (které ruční označení ruší)
   položka zmizí; je-li označený kandidát totožný s naladěnou stanicí,
   zobrazí se jen jednou.
@@ -438,6 +438,6 @@ Při zapnuté sekci `propagation` se nejvýše jednou za hodinu načtou aktuáln
 Kp a SFI z NOAA SWPC. Station Agent z nich, QTH lokátoru a lokálního
 slunečního času autonomně vytvoří transparentní výhled 0–1 pro každé
 podporované pásmo. Scoring síť nevolá; spotřebuje pouze tento hodinový
-snapshot. Aktuální Kp zůstává v pravém horním rohu GUI. Spuštění s
-`--verbose` vypíše při každém obnovení kandidátů celý propagation snapshot
+snapshot. Box Šíření zobrazuje Kp, SFI a rychlost slunečního větru z NOAA SWPC.
+Spuštění s `--verbose` vypíše při každém obnovení kandidátů celý propagation snapshot
 i všechny `ScoreReason` faktory každého kandidáta do terminálu/PowerShellu.

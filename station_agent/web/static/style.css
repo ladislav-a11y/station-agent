@@ -585,12 +585,11 @@ th, td {
 #candidates-table th:nth-child(4) { width: 6%; }  /* Mód */
 #candidates-table th:nth-child(5) { width: 8%; }  /* Čerstvost */
 #candidates-table th:nth-child(6) { width: 7%; }  /* Zdroje */
-#candidates-table th:nth-child(7) { width: 11%; } /* Spolehlivost */
-#candidates-table th:nth-child(8) { width: 7%; }  /* Skóre */
-#candidates-table th:nth-child(9) { width: 6%; }  /* Bearing */
-#candidates-table th:nth-child(10) { width: 6%; } /* Rotátor */
-#candidates-table th:nth-child(11) { width: 7%; } /* Vzdálenost */
-#candidates-table th:nth-child(12) { width: 11%; } /* Detail */
+#candidates-table th:nth-child(7) { width: 11%; } /* Reliability */
+#candidates-table th:nth-child(8) { width: 6%; }  /* Bearing */
+#candidates-table th:nth-child(9) { width: 6%; }  /* Rotátor */
+#candidates-table th:nth-child(10) { width: 7%; } /* Vzdálenost */
+#candidates-table th:nth-child(11) { width: 11%; } /* Detail */
 
 /* Připnuté záhlaví tabulky kandidátů pod připnutou hlavičkou aplikace;
    --app-header-height nastavuje app.js syncHeaderHeight(). */
@@ -613,6 +612,9 @@ th, td {
   overflow-wrap: anywhere;
   cursor: pointer;
 }
+
+#reliability-sort span::after { content: " ▼"; }
+th[aria-sort="ascending"] #reliability-sort span::after { content: " ▲"; }
 
 .detail-toggle {
   font-size: 0.8rem;
