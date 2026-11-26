@@ -1,4 +1,5 @@
 from dataclasses import replace
+from itertools import product
 import time
 import unittest
 
@@ -24,6 +25,74 @@ def make_candidate(
 
 
 class AutoTuneEngineTests(unittest.TestCase):
+    def test_first_tune_requires_known_reliability_at_or_above_each_minimum(self):
+        for minimum, offset in product((0, 50, 60, 90, 100), (None, -1, 0, 1)):
+            with self.subTest(minimum=minimum, offset=offset):
+                reliability = None if offset is None else minimum + offset
+                if reliability is not None and not 0 <= reliability <= 100:
+                    continue
+                engine = AutoTuneEngine(AutoTuneConfig(
+                    enabled=True, min_reliability=minimum, min_hold_seconds=120, min_reliability_delta=50,
+                ))
+                candidate = make_candidate("OK1ABC", reliability)
+                decision = engine.decide([candidate], current=None, now=1000)
+                if offset is not None and offset >= 0:
+                    self.assertEqual(decision.action, "TUNE")
+                    self.assertIs(decision.candidate, candidate)
+                else:
+                    self.assertEqual(decision.action, "NONE")
+                    reason = "nemá známou Reliability" if offset is None else f"minimální Reliability {minimum} %"
+                    self.assertIn(reason, decision.reason)
+
+    def test_settings_matrix_applies_each_gate_at_its_boundary(self):
+        now = 1000
+        current = RigState(14_195_000, "SSB", now, "W1AW", reliability_pct=50)
+        for enabled, hold, minimum, delta, seconds in product(
+            (False, True), (False, True), (0, 50, 60, 90, 100), (0, 5, 8, 50), (0, 120),
+        ):
+            engine = AutoTuneEngine(AutoTuneConfig(
+                enabled=enabled, hold=hold, min_reliability=minimum,
+                min_reliability_delta=delta, min_hold_seconds=seconds,
+            ))
+            for elapsed, reliability in product(
+                (0, 119.9, 120), (None, 0, 49, 50, 54, 55, 57, 58, 59, 60, 89, 90, 99, 100),
+            ):
+                with self.subTest(
+                    enabled=enabled, hold=hold, minimum=minimum, delta=delta,
+                    seconds=seconds, elapsed=elapsed, reliability=reliability,
+                ):
+                    competitor = replace(make_candidate("OK1ABC", reliability), last_seen=now)
+                    decision = engine.decide([competitor], current, now=now + elapsed)
+                    if hold:
+                        reason = "HOLD režim je aktivní"
+                    elif not enabled:
+                        reason = "AUTO TUNE je vypnuté"
+                    elif reliability is None:
+                        reason = "nemá známou Reliability"
+                    elif reliability < minimum:
+                        reason = f"minimální Reliability {minimum} %"
+                    elif elapsed < seconds:
+                        reason = "minimální doba držení ještě neuplynula"
+                    elif reliability - 50 < delta:
+                        reason = f"rozdíl Reliability {reliability - 50} p. b."
+                    else:
+                        reason = None
+                    if reason is None:
+                        self.assertEqual(decision.action, "TUNE")
+                        self.assertIs(decision.candidate, competitor)
+                    else:
+                        self.assertEqual(decision.action, "NONE")
+                        self.assertIsNone(decision.candidate)
+                        self.assertIn(reason, decision.reason)
+
+    def test_delta_accepts_decimal_values_exactly_at_threshold(self):
+        engine = AutoTuneEngine(AutoTuneConfig(
+            enabled=True, min_reliability=0, min_reliability_delta=8, min_hold_seconds=0,
+        ))
+        current = RigState(14_195_000, "SSB", 1000, "W1AW", reliability_pct=60.1)
+        decision = engine.decide([make_candidate("OK1ABC", 68.1)], current, now=1000)
+        self.assertEqual(decision.action, "TUNE")
+
     def test_disabled_returns_none(self):
         cfg = AutoTuneConfig(enabled=False)
         engine = AutoTuneEngine(cfg)

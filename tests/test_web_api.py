@@ -19,7 +19,8 @@ import urllib.request
 
 from station_agent.adapters.log4om_grid import GridSnapshot
 from station_agent.app_state import AppState, PollingLoop
-from station_agent.config import AppConfig, WebConfig
+from station_agent.cli import build_app_state
+from station_agent.config import AppConfig, DatabaseConfig, WebConfig
 from station_agent.db import Database
 from station_agent.log4om import Log4OMBridge
 from station_agent.log4om_lookup import QSOVerificationResult, QSOVerificationStatus
@@ -688,8 +689,9 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         self.assertTrue(data["autotune"]["hold"])
 
     def test_status_countdown_runs_only_during_autotune(self):
+        self.app_state.refresh_candidates()
         self.app_state.current_rig_state = RigState(
-            freq_hz=14_195_000, mode="SSB", tuned_at=900.0, callsign="DX1AA",
+            freq_hz=14_195_000, mode="SSB", tuned_at=900.0, callsign="JA1XYZ",
         )
         self.app_state.config.autotune.min_hold_seconds = 120.0
         self._post_json("/api/autotune", {"enabled": True, "hold": False})
@@ -731,7 +733,7 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         for elapsed in (0.0, 60.0, 3600.0, 86_400.0):
             decision = self.app_state.run_autotune_cycle(now=base_now + elapsed)
             self.assertEqual(decision.action, "NONE")
-            self.assertEqual(decision.reason, "AUTO TUNE je vypnuté")
+            self.assertIn("HOLD režim je aktivní", decision.reason)
             self.assertFalse(self.app_state.config.autotune.enabled)
             self.assertTrue(self.app_state.config.autotune.hold)
 
@@ -898,6 +900,144 @@ class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
             "/api/autotune",
             {"enabled": True, "hold": False, "min_reliability": 0, "min_hold_seconds": 0, "min_reliability_delta": 0},
         )
+
+    def _get_status(self):
+        with urllib.request.urlopen(f"{self.base_url}/api/status", timeout=5) as response:
+            return json.load(response)
+
+    def test_runtime_tuning_settings_apply_immediately_and_restore_on_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "station.sqlite3")
+            with Database(path) as db, mock.patch.object(self.app_state, "db", db):
+                now = time.time()
+                with mock.patch.object(server_module.time, "time", return_value=now):
+                    cfg = {"enabled": True, "hold": False, "min_hold_seconds": 120,
+                           "min_reliability_delta": 8, "min_reliability": 90}
+                    before = self._get_status()
+                    self._post_json("/api/filters", {"bands": ["20m"], "modes": ["SSB"]})
+                    _, data = self._post_json("/api/autotune", dict(cfg, min_reliability=100))
+                    self.assertIn("minimální Reliability 100 %", data["autotune_block_reason"])
+                    self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+                    _, data = self._post_json("/api/autotune", cfg)
+                    self.assertIsNone(data["autotune_block_reason"])
+                    self._post_json("/api/filters", {"bands": before["bands"], "modes": before["modes"]})
+                    _, data = self._post_json("/api/tune", {
+                        "callsign": "JA1XYZ", "freq_hz": 14_195_000, "mode": "SSB",
+                    })
+                    self.assertTrue(data["autotune"]["hold"])
+                    self.assertIn("HOLD", data["autotune_block_reason"])
+                    _, data = self._post_json("/api/autotune", {"enabled": True})
+                    self.assertIn("doba držení", data["autotune_block_reason"])
+                    self.assertEqual(data["autotune"]["autotune_remaining_seconds"], 120)
+                    _, data = self._post_json("/api/autotune", {"min_hold_seconds": 0})
+                    self.assertIn("rozdíl Reliability 5 p. b.", data["autotune_block_reason"])
+                    self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+                    _, data = self._post_json("/api/autotune", {"min_reliability_delta": 5})
+                    self.assertIsNone(data["autotune_block_reason"])
+                    self.assertEqual(self.app_state.run_autotune_cycle().candidate.callsign, "ZS6DEF")
+
+                    _, data = self._post_json("/api/autotune", {"enabled": False})
+                    self.assertEqual(data["autotune_block_reason"], "AUTO TUNE je vypnuté")
+                    saved = dict(cfg, enabled=False, hold=True, min_hold_seconds=0,
+                                 min_reliability_delta=5, min_reliability=100)
+                    _, data = self._post_json("/api/autotune", saved)
+                    self.assertEqual(db.load_autotune_preferences(), saved)
+            restarted = build_app_state(AppConfig(database=DatabaseConfig(path=path)))
+            try:
+                self.assertEqual(vars(restarted.config.autotune), saved)
+                restarted.source = FixtureGridSource()
+                restarted.refresh_candidates()
+                self.assertIn("HOLD", restarted.run_autotune_cycle().reason)
+                self.assertEqual(restarted.rig.set_frequency_calls, [])
+            finally:
+                restarted.rig.close()
+                restarted.db.close()
+
+    def test_status_distinguishes_disappeared_spot_and_unavailable_cluster(self):
+        self._enable_autotune()
+        tuned = self.app_state.run_autotune_cycle().candidate
+        source = mock.Mock(name="cluster")
+        source.name = "log4om"
+        self.app_state.source = source
+        source.fetch.return_value = GridSnapshot(status="error", error="Log4OM2 neběží.")
+        self.app_state.refresh_candidates()
+        status = self._get_status()
+        self.assertEqual(status["rig"]["callsign"], tuned.callsign)
+        self.assertEqual(status["rig"]["freq_hz"], tuned.freq_hz)
+        self.assertEqual(status["rig"]["spot_status"], "unavailable")
+        self.assertIsNone(status["rig"]["reliability_pct"])
+        self.assertEqual(status["autotune_block_reason"], "Log4OM2 neběží.")
+
+        source.fetch.return_value = GridSnapshot(status="ok")
+        self.app_state.refresh_candidates()
+        status = self._get_status()
+        self.assertEqual(status["rig"]["spot_status"], "missing")
+        self.assertIsNone(status["rig"]["reliability_pct"])
+        self.assertIn("tabulka clusteru Log4OM2 je prázdná", status["autotune_block_reason"])
+        self.assertEqual(self.app_state.rig.set_frequency_calls, [tuned.freq_hz])
+
+    @unittest.skipUnless(shutil.which("node"), "test vykreslení vyžaduje Node.js")
+    def test_gui_labels_unavailable_or_missing_spot_and_disables_qso_action(self):
+        with urllib.request.urlopen(f"{self.base_url}/app.js", timeout=5) as response:
+            javascript = response.read().decode("utf-8")
+        functions = (
+            ("tunedCandidate", "buildFilterCheckboxes"),
+            ("renderQsoAction", "renderFilterSummary"),
+            ("renderRigStatus", "fmtObservedAge"),
+        )
+        script = "\n".join(
+            javascript[javascript.index(f"function {start}("):javascript.index(f"function {end}(")]
+            for start, end in functions
+        )
+        script += """
+const assert = require("node:assert/strict");
+const elements = {"rig-status": {}, "qso-button": {}, "qso-target": {}};
+const document = {getElementById: id => elements[id]};
+const MODE_LABELS = {SSB: "SSB"};
+const candidate = {callsign: "OK1ABC", freq_hz: 14195000, mode: "SSB", band: "20m",
+                   country: "Česko", bearing_deg: 120};
+const state = {candidates: [candidate], modes: new Set(["SSB"]), bands: new Set(["20m"]),
+               tunePending: false, qsoPending: false};
+for (const [spot_status, label] of [
+  ["visible", "Česko"],
+  ["hidden", "spot je skrytý v seznamu"],
+  ["missing", "spot chybí nebo vypršel"],
+  ["unavailable", "spot nelze ověřit"],
+]) {
+  renderRigStatus({rig: {...candidate, spot_status}});
+  assert.ok(elements["rig-status"].innerHTML.includes("14.195 MHz · SSB · OK1ABC"));
+  assert.ok(elements["rig-status"].innerHTML.includes(label));
+  assert.equal(elements["qso-button"].disabled, spot_status !== "visible");
+}
+"""
+        result = subprocess.run(
+            ["node", "-"], input=script, encoding="utf-8", capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_or_unsaved_settings_do_not_change_running_config(self):
+        self._enable_autotune()
+        original = self._get_status()["autotune"]
+        saved = self.app_state.db.load_autotune_preferences()
+        for key, bad_value in (
+            ("hold", "false"), ("min_reliability", 101), ("min_reliability", 50.5),
+            ("min_hold_seconds", None), ("min_reliability_delta", -1),
+        ):
+            with self.subTest(key=key, value=bad_value):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self._post_json("/api/autotune", {"enabled": False, key: bad_value})
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+                self.assertEqual(self._get_status()["autotune"], original)
+        with mock.patch.object(self.app_state.db, "save_autotune_preferences",
+                               side_effect=sqlite3.OperationalError("write failed")):
+            with self.assertLogs("station_agent.web.server", level="ERROR"):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self._post_json("/api/autotune", {"enabled": False, "min_reliability": 100})
+            self.assertEqual(error.exception.code, 500)
+            error.exception.close()
+        self.assertEqual(self._get_status()["autotune"], original)
+        self.assertEqual(self.app_state.db.load_autotune_preferences(), saved)
 
     def test_zs6def_cw_wins_unfiltered_but_must_not_be_picked_when_cw_and_40m_disabled(self):
         # Nejprve ověříme, že mock ZS6DEF/7.030 CW má skutečně nejvyšší
@@ -1121,11 +1261,12 @@ class ShutdownEndpointTests(unittest.TestCase):
         self.assertTrue(self._wait_until(lambda: not self.thread.is_alive()))
 
         def _original_connection_closed() -> bool:
-            try:
-                self.app_state.db._conn.execute("SELECT 1")
-                return False
-            except sqlite3.ProgrammingError:
-                return True
+            with self.app_state.lock:
+                try:
+                    self.app_state.db._conn.execute("SELECT 1")
+                    return False
+                except sqlite3.ProgrammingError:
+                    return True
 
         # Čeká, až _perform_shutdown skutečně zavolá db.close() -- ne jen na
         # to, že data jsou vyčištěná (commit by mohl proběhnout dřív, než

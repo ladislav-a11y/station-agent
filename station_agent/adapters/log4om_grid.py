@@ -33,6 +33,8 @@ class GridSnapshot:
     candidates: tuple[Candidate, ...] = ()
     status: str = "pending"
     error: str | None = None
+    # Sloučený seznam může vynechat starší řádek na jiné frekvenci.
+    observed_candidates: tuple[Candidate, ...] | None = None
 
 
 def helper_path() -> Path:
@@ -115,15 +117,19 @@ def parse_grid(payload: str) -> GridSnapshot:
         raise ValueError("Odpověď pomocného skriptu neobsahuje řádky")
 
     newest: dict[tuple[str, str, str], Candidate] = {}
+    observed = []
     for row in data["rows"]:
         candidate = _parse_row(row) if isinstance(row, dict) else None
         if candidate is None:
             continue
+        observed.append(candidate)
         key = candidate.callsign, candidate.band, candidate.mode
         previous = newest.get(key)
         if previous is None or candidate.last_seen > previous.last_seen:
             newest[key] = candidate
-    return GridSnapshot(tuple(newest.values()), status="ok")
+    if data["rows"] and not observed:
+        return GridSnapshot(status="error", error="Z tabulky clusteru Log4OM2 nelze přečíst žádný řádek.")
+    return GridSnapshot(tuple(newest.values()), status="ok", observed_candidates=tuple(observed))
 
 
 class Log4OMGridSource:

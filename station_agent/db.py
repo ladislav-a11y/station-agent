@@ -149,21 +149,21 @@ class Database:
         """Atomicky zapamatuje poslední hodnoty formuláře AUTO TUNE (viz
         web/server.py POST /api/autotune), aby se po restartu obnovilo
         stejné nastavení, ne výchozí hodnoty z config.yaml."""
-        self._conn.execute(
-            """
-            INSERT INTO autotune_preferences
-                (id, enabled, hold, min_hold_seconds, min_score_delta, min_score)
-            VALUES (1, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                enabled = excluded.enabled,
-                hold = excluded.hold,
-                min_hold_seconds = excluded.min_hold_seconds,
-                min_score_delta = excluded.min_score_delta,
-                min_score = excluded.min_score
-            """,
-            (int(enabled), int(hold), min_hold_seconds, min_reliability_delta, min_reliability),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO autotune_preferences
+                    (id, enabled, hold, min_hold_seconds, min_score_delta, min_score)
+                VALUES (1, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    hold = excluded.hold,
+                    min_hold_seconds = excluded.min_hold_seconds,
+                    min_score_delta = excluded.min_score_delta,
+                    min_score = excluded.min_score
+                """,
+                (int(enabled), int(hold), min_hold_seconds, min_reliability_delta, min_reliability),
+            )
 
     def load_autotune_preferences(self) -> dict[str, object] | None:
         """Vrátí poslední uložené AUTO TUNE nastavení, nebo ``None`` před

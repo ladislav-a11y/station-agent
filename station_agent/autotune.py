@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class TuneDecision:
-    action: str  # "NONE" | "TUNE"
+    action: str  # "NONE" | "TUNE" | "ERROR"
     candidate: Candidate | None
     reason: str
 
@@ -33,35 +34,62 @@ class AutoTuneEngine:
         now: float | None = None,
         allowed_bands: set[str] | None = None,
         allowed_modes: set[str] | None = None,
+        *,
+        unavailable_reason: str | None = None,
+        empty_reason: str = "v tabulce nejsou žádné aktuální kandidáty",
+        current_spot_missing: bool = False,
     ) -> TuneDecision:
         now = time.time() if now is None else now
 
-        if not self.cfg.enabled:
-            return TuneDecision("NONE", None, "AUTO TUNE je vypnuté")
         if self.cfg.hold:
             return TuneDecision("NONE", None, "HOLD režim je aktivní -- přeladění zablokováno")
+        if not self.cfg.enabled:
+            return TuneDecision("NONE", None, "AUTO TUNE je vypnuté")
+        if unavailable_reason:
+            return TuneDecision("NONE", None, unavailable_reason)
 
+        had_candidates = bool(candidates)
         if allowed_modes is not None:
             candidates = [c for c in candidates if c.mode in allowed_modes]
         if allowed_bands is not None:
             candidates = [c for c in candidates if c.band in allowed_bands]
 
+        if not candidates:
+            reason = "žádný kandidát neodpovídá vybranému pásmu a módu" if had_candidates else empty_reason
+            return TuneDecision("NONE", None, reason)
+
         eligible = []
+        known_reliability = met_minimum = False
         for candidate in candidates:
             reliability = candidate.reliability_pct
-            if reliability is None or reliability < self.cfg.min_reliability:
+            if reliability is None:
                 continue
+            known_reliability = True
+            if reliability < self.cfg.min_reliability:
+                continue
+            met_minimum = True
             validation = _tuning_validation(candidate)
             if validation.valid and validation.band == candidate.band:
                 eligible.append((reliability, candidate))
         if not eligible:
-            return TuneDecision(
-                "NONE", None, f"žádný kandidát vhodný k naladění s minimální Reliability {self.cfg.min_reliability} %"
-            )
+            if met_minimum:
+                reason = "kandidáti s dostatečnou Reliability neprošli kontrolou pásmového plánu"
+            elif known_reliability:
+                reason = f"žádný kandidát nedosahuje minimální Reliability {self.cfg.min_reliability} %"
+            else:
+                reason = "žádný kandidát nemá známou Reliability"
+            return TuneDecision("NONE", None, reason)
         best_reliability, best = max(
             eligible,
             key=lambda entry: (entry[0], entry[1].last_seen),
         )
+
+        if current_spot_missing:
+            return TuneDecision(
+                "TUNE", best,
+                f"dosavadní spot v clusteru chybí nebo vypršel, ladím na {best.callsign} "
+                f"(Reliability {best_reliability:g} %)",
+            )
 
         if current is None or current.callsign is None:
             return TuneDecision(
@@ -79,18 +107,20 @@ class AutoTuneEngine:
                 f"(Reliability {best_reliability:g} %)"
             )
 
-        held_for = now - current.tuned_at
+        held_for = max(0, now - current.tuned_at)
         if held_for < self.cfg.min_hold_seconds:
             return TuneDecision(
                 "NONE",
                 None,
                 f"minimální doba držení ještě neuplynula "
-                f"({held_for:.0f}s / {self.cfg.min_hold_seconds:.0f}s)",
+                f"(zbývá {math.ceil(self.cfg.min_hold_seconds - held_for)} s)",
             )
 
         current_reliability = current.reliability_pct
         delta = best_reliability - (current_reliability or 0)
-        if delta < self.cfg.min_reliability_delta:
+        if delta < self.cfg.min_reliability_delta and not math.isclose(
+            delta, self.cfg.min_reliability_delta, rel_tol=0, abs_tol=1e-12
+        ):
             return TuneDecision(
                 "NONE",
                 None,
@@ -112,7 +142,7 @@ def _tuning_validation(candidate: Candidate) -> ModeFrequencyValidation:
 
 
 def apply_decision(
-    rig: RigControl, decision: TuneDecision, db: Database | None = None
+    rig: RigControl, decision: TuneDecision, db: Database | None = None, *, now: float | None = None
 ) -> RigState | None:
     """Provede TUNE rozhodnutí (set_frequency + set_mode) a vrátí nový RigState.
 
@@ -143,7 +173,7 @@ def apply_decision(
     return RigState(
         freq_hz=candidate.freq_hz,
         mode=candidate.mode,
-        tuned_at=time.time(),
+        tuned_at=time.time() if now is None else now,
         callsign=candidate.callsign,
         country=candidate.country,
         bearing_deg=candidate.bearing_deg,

@@ -33,6 +33,19 @@ try {
         [void][StationAgent.Win]::SetWindowPos($p.MainWindowHandle, [IntPtr]1, 0, 0, 0, 0, 0x13)
         if ($front -ne [IntPtr]::Zero) { [void][StationAgent.Win]::SetForegroundWindow($front) }
     }
+    # Pracuje-li operator prave v Log4OM2 (okno v popredi a vstup v posledni minute), nesahat na nej vubec.
+    Add-Type -Namespace StationAgent -Name Input -MemberDefinition '[StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; } [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO p); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid); [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, System.IntPtr w, System.Text.StringBuilder l, uint flags, uint timeout, out System.IntPtr result);'
+    if (-not $started) {
+        $fgPid = [uint32]0
+        [void][StationAgent.Input]::GetWindowThreadProcessId([StationAgent.Win]::GetForegroundWindow(), [ref]$fgPid)
+        if ($fgPid -eq $p.Id) {
+            $li = New-Object StationAgent.Input+LASTINPUTINFO
+            $li.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($li)
+            [void][StationAgent.Input]::GetLastInputInfo([ref]$li)
+            $idle = ([Environment]::TickCount - [int]$li.dwTime) / 1000
+            if ($idle -lt 60) { throw 'log4om_in_use' }
+        }
+    }
     $mine = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, $p.Id)
     function Get-MainWindow { @($A::RootElement.FindAll($Scope::Children, $mine)) | Where-Object { $_.Current.Name -like 'LOG4OM*' } | Select-Object -First 1 }
     $win = Get-MainWindow
@@ -79,7 +92,28 @@ try {
         $byRow[$n][$col] = $v
     }
     $rows = @($byRow.Keys | Sort-Object | ForEach-Object { if ($byRow[$_]['Callsign']) { [pscustomobject]$byRow[$_] } })
-    ConvertTo-Json -InputObject @{ ok = $true; rows = $rows } -Depth 4 -Compress
+    # rozepsana volaci znacka v zadavacim okne (prazdne pole ukazuje napis CALLSIGN)
+    $entry = ''
+    try {
+        $isPane = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::Pane)
+        $wr = $win.Current.BoundingRectangle
+        $box = $null
+        foreach ($e in $win.FindAll($Scope::Descendants, $isPane)) {
+            $c = $e.Current
+            if ($c.ClassName -notlike '*.EDIT.*') { continue }
+            $r = $c.BoundingRectangle
+            if ([double]::IsInfinity($r.Y)) { continue }
+            if (($r.X - $wr.X) -lt 80 -and ($r.Y - $wr.Y) -lt 180 -and $r.Width -ge 120 -and $r.Height -ge 24) { $box = $c; break }
+        }
+        if ($box) {
+            $sb = New-Object System.Text.StringBuilder 64
+            $res = [IntPtr]::Zero
+            [void][StationAgent.Input]::SendMessageTimeout([IntPtr]$box.NativeWindowHandle, 0x000D, [IntPtr]64, $sb, 2, 1000, [ref]$res)
+            $t = $sb.ToString().Trim().ToUpperInvariant()
+            if ($t -and $t -ne 'CALLSIGN' -and $t -match '^[A-Z0-9/]{3,16}$') { $entry = $t }
+        }
+    } catch {}
+    ConvertTo-Json -InputObject @{ ok = $true; rows = $rows; entry = $entry } -Depth 4 -Compress
 } catch {
     ConvertTo-Json -InputObject @{ ok = $false; error = $_.Exception.Message } -Compress
 }

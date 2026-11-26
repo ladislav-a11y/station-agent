@@ -4,12 +4,12 @@ AUTO TUNE dohromady. Používá ho jak CLI/polling smyčka, tak web GUI.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
+from dataclasses import replace
 
 from station_agent.adapters.log4om_grid import GridSnapshot, Log4OMGridSource
 from station_agent.autotune import AutoTuneEngine, TuneDecision, apply_decision
@@ -64,12 +64,14 @@ class AppState:
     def refresh_candidates(self, now: float | None = None) -> list[Candidate]:
         # Windows UI Automation může čekat až 20 s. Během čtení může GUI
         # dál zobrazovat poslední zveřejněný snapshot a ovládat HOLD.
-        grid = self.source.fetch()
+        try:
+            grid = self.source.fetch()
+        except Exception:
+            logger.exception("Čtení tabulky clusteru Log4OM2 selhalo")
+            grid = GridSnapshot(status="error", error="Tabulku clusteru Log4OM2 nelze načíst.")
         now = time.time() if now is None else now
         with self.lock:
             self.grid = grid
-            fresh = self._fresh_candidates(grid.candidates, now)
-            self._sync_current_reliability(fresh)
             return self.apply_candidate_filters(now)
 
     def _fresh_candidates(self, candidates: Sequence[Candidate], now: float) -> list[Candidate]:
@@ -84,6 +86,11 @@ class AppState:
     def apply_candidate_filters(self, now: float | None = None) -> list[Candidate]:
         now = time.time() if now is None else now
         with self.lock:
+            self._sync_current_reliability(self.current_cluster_candidate(now))
+            if self.grid.status != "ok":
+                self.latest_candidates = []
+                self.log4om_verification = None
+                return self.latest_candidates
             candidates = [
                 c for c in self._fresh_candidates(self.grid.candidates, now)
                 if c.band in self.config.bands and c.mode in self.config.modes
@@ -98,16 +105,23 @@ class AppState:
             self.latest_candidates = self._filter_log4om_candidates(candidates)
             return self.latest_candidates
 
-    def _sync_current_reliability(self, candidates: list[Candidate]) -> None:
+    def current_cluster_candidate(self, now: float) -> Candidate | None:
+        """Najde přesný čerstvý spot před použitím filtrů seznamu."""
         state = self.current_rig_state
-        if state is None or state.callsign is None:
-            return
-        for candidate in candidates:
-            if (candidate.callsign, candidate.freq_hz, candidate.mode) == (
-                state.callsign, state.freq_hz, state.mode
-            ):
-                state.reliability_pct = candidate.reliability_pct
-                break
+        if self.grid.status != "ok" or state is None or state.callsign is None:
+            return None
+        observed = self.grid.observed_candidates
+        candidates = self.grid.candidates if observed is None else observed
+        return max(
+            (c for c in self._fresh_candidates(candidates, now)
+             if (c.callsign, c.freq_hz, c.mode) == (state.callsign, state.freq_hz, state.mode)),
+            key=lambda c: c.last_seen,
+            default=None,
+        )
+
+    def _sync_current_reliability(self, candidate: Candidate | None) -> None:
+        if self.current_rig_state is not None:
+            self.current_rig_state.reliability_pct = candidate.reliability_pct if candidate else None
 
     def _filter_log4om_candidates(self, candidates: list[Candidate]) -> list[Candidate]:
         """Odstraní pouze přesné, ověřené shody z externí historie.
@@ -142,23 +156,69 @@ class AppState:
         self.log4om_verification = last_verified
         return usable
 
-    def run_autotune_cycle(self, now: float | None = None) -> TuneDecision:
-        now = time.time() if now is None else now
+    def evaluate_autotune(self, now: float) -> TuneDecision:
+        """Stejné rozhodnutí pro polling i aktuální důvod ve webu, bez ladění."""
         with self.lock:
-            # Lookup je doplňkový filtr duplicit. Jeho nedostupnost se zobrazí
-            # operátorovi, ale nesmí vyřadit jinak funkční cestu AUTO TUNE.
-            # Všechny původní bezpečnostní brány AutoTuneEngine zůstávají.
-            decision = self.autotune_engine.decide(
-                self.visible_candidates(now),
-                self.current_rig_state,
+            candidates = self.visible_candidates(now)
+            current_spot = self.current_cluster_candidate(now)
+            current = self.current_rig_state
+            if current is not None:
+                current = replace(current, reliability_pct=current_spot.reliability_pct if current_spot else None)
+            unavailable = None
+            if self.grid.status == "error":
+                unavailable = self.grid.error or "Tabulku clusteru Log4OM2 nelze načíst."
+            elif self.grid.status != "ok":
+                unavailable = "Čekám na načtení tabulky clusteru Log4OM2."
+            empty_reason = "tabulka clusteru Log4OM2 je prázdná"
+            if not candidates and self.grid.candidates:
+                fresh = self._fresh_candidates(self.grid.candidates, now)
+                if not fresh:
+                    empty_reason = "v tabulce clusteru nejsou žádné čerstvé spoty"
+                elif not any(c.band in self.config.bands and c.mode in self.config.modes for c in fresh):
+                    empty_reason = "žádný kandidát neodpovídá vybranému pásmu a módu"
+                elif self.log4om_filter_enabled:
+                    empty_reason = "všechny kandidáty skryl filtr potvrzených QSO"
+                else:
+                    empty_reason = "v seznamu nejsou žádné aktuální kandidáty"
+            return self.autotune_engine.decide(
+                candidates,
+                current,
                 now=now,
                 allowed_bands=set(self.config.bands),
                 allowed_modes=set(self.config.modes),
+                unavailable_reason=unavailable,
+                empty_reason=empty_reason,
+                current_spot_missing=current is not None and current.callsign is not None and current_spot is None,
             )
-            if decision.action == "TUNE":
-                new_state = apply_decision(self.rig, decision, self.db)
-                if new_state is not None:
-                    self.current_rig_state = new_state
+
+    def _record_tune_error(self, candidate: Candidate, reason: str) -> None:
+        self.last_decision = TuneDecision("ERROR", candidate, reason)
+        # Nastavení frekvence mohlo uspět před selháním nastavení módu.
+        previous = self.current_rig_state
+        try:
+            actual = self.rig.get_status()
+        except Exception:
+            self.current_rig_state = None
+            return
+        if previous is None or (actual.freq_hz, actual.mode) != (previous.freq_hz, previous.mode):
+            self.current_rig_state = actual
+
+    def run_autotune_cycle(self, now: float | None = None) -> TuneDecision:
+        with self.lock:
+            evaluated_at = time.time() if now is None else now
+            self._sync_current_reliability(self.current_cluster_candidate(evaluated_at))
+            decision = self.evaluate_autotune(evaluated_at)
+            if decision.action == "TUNE" and decision.candidate is not None:
+                candidate = decision.candidate
+                try:
+                    self.current_rig_state = apply_decision(self.rig, decision, now=now)
+                except Exception:
+                    self._record_tune_error(candidate, f"AUTO TUNE: naladění na {candidate.callsign} selhalo.")
+                    raise
+                try:
+                    self.db.log_autotune(candidate.callsign, candidate.freq_hz, candidate.mode, decision.reason)
+                except sqlite3.Error:
+                    logger.exception("Automatické naladění proběhlo, zápis do databáze selhal")
             self.last_decision = decision
             return decision
 
@@ -204,7 +264,10 @@ class AppState:
                 reason = f"Naladění na {candidate.callsign} selhalo."
                 if isinstance(exc, ValueError):
                     reason += f" {exc}"
-                self.last_decision = TuneDecision("ERROR", candidate, reason)
+                if isinstance(exc, ValueError):
+                    self.last_decision = TuneDecision("ERROR", candidate, reason)
+                else:
+                    self._record_tune_error(candidate, reason)
                 raise
             self.current_rig_state = new_state
             cfg = self.autotune_engine.cfg

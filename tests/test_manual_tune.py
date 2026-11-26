@@ -119,7 +119,7 @@ class ManualTuneAppStateTests(unittest.TestCase):
 
         self.assertFalse(self.app_state.autotune_engine.cfg.enabled)
         self.assertTrue(self.app_state.autotune_engine.cfg.hold)
-        self.assertEqual(decision.reason, "AUTO TUNE je vypnuté")
+        self.assertIn("HOLD režim je aktivní", decision.reason)
 
     def test_manual_tune_does_not_toggle_autotune_when_candidate_rejected(self):
         self.app_state.refresh_candidates()
@@ -310,7 +310,7 @@ class ManualTuneApiTests(unittest.TestCase):
             band="40m",
             last_seen=time.time(),
         )
-        self.app_state.latest_candidates = [bad_candidate]
+        self.app_state.latest_candidates.append(bad_candidate)
 
         status, data = self._post_json(
             "/api/tune", {"callsign": "ZS6DEF", "freq_hz": 7_000_000, "mode": "SSB"}

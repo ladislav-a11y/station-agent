@@ -23,6 +23,8 @@ Pro každou kombinaci značky, pásma a módu se použije nejnovější řádek 
 
 AUTO TUNE používá `autotune.min_reliability` a `autotune.min_reliability_delta`. Přeladění respektuje HOLD, minimální dobu držení, aktivní filtry, kontrolu historie a kontrolu pásmového plánu. Kandidát bez známé Reliability je způsobilý pouze pro ruční ladění. Tlačítko **Naladit** v řádku nastaví frekvenci a mód a po úspěchu zapne HOLD. HOLD se uvolní tlačítkem **Vypnout HOLD** nebo zapnutím AUTO TUNE. Mód opravený podle frekvence je v tabulce podtržený a používá se i pro filtry a ladění. Pro SSB obě cesty používají USB nebo LSB z pole Modulation Type, je-li uvedeno. Naladěnou stanici lze ručně zapsat v panelu **Historie QSO**. Hodnota **Rotátor** je přepočet SP pro ruční nastavení.
 
+Spot naladěné stanice se v clusteru ověřuje podle značky, přesné frekvence a módu. Čerstvý spot skrytý filtrem nebo sloučením řádků dál určuje dobu držení a rozdíl Reliability. Po potvrzeném zmizení z úspěšně načtené tabulky nebo po expiraci se jeho Reliability vymaže. AUTO TUNE může hned vybrat náhradu splňující minimum, pásmo, mód a ostatní filtry. Bez vhodné náhrady zůstane přijímač na poslední frekvenci a GUI označí spot jako chybějící. Chyba čtení clusteru pozastaví AUTO TUNE do úspěšného čtení a GUI označí spot jako neověřitelný. Chyba kontroly historie QSO v Log4OM2 vypne účinek filtru potvrzených QSO pro dané načtení.
+
 Starší `config.yaml` lze ponechat. Sekce `sources`, `polling`, `qrz` a `notifications` se ignorují. Staré klíče `scoring.min_score`, `scoring.spot_max_age_minutes` a `autotune.min_score_delta` jsou kompatibilní s novým nastavením.
 
 ## Testy a sestavení

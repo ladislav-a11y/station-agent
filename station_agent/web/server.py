@@ -14,6 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -50,7 +51,7 @@ def _is_benign_disconnect(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, "winerror", None) in _BENIGN_DISCONNECT_WINERRORS
 
 
-def _autotune_remaining_seconds(app_state: AppState) -> float | None:
+def _autotune_remaining_seconds(app_state: AppState, now: float, has_current_spot: bool) -> float | None:
     """Kolik sekund AUTO TUNE ještě musí držet aktuální stanici.
 
     ``min_hold_seconds`` je prodleva mezi automatickými přeladěními, nikoli
@@ -58,14 +59,32 @@ def _autotune_remaining_seconds(app_state: AppState) -> float | None:
     """
     cfg = app_state.config.autotune
     state = app_state.current_rig_state
-    if not cfg.enabled or cfg.hold or state is None:
+    if not cfg.enabled or cfg.hold or state is None or not has_current_spot:
         return None
-    return round(max(0.0, cfg.min_hold_seconds - (time.time() - state.tuned_at)), 1)
+    return round(max(0.0, cfg.min_hold_seconds - max(0.0, now - state.tuned_at)), 1)
 
 
 def _build_status(app_state: AppState) -> dict:
     cfg = app_state.config
     with app_state.lock:
+        now = time.time()
+        rig = rig_state_to_dict(app_state.current_rig_state)
+        current_spot = app_state.current_cluster_candidate(now)
+        if rig is not None and rig["callsign"] is not None:
+            if app_state.grid.status != "ok":
+                spot_status = "unavailable"
+            elif current_spot is None:
+                spot_status = "missing"
+            elif any(
+                (c.callsign, c.freq_hz, c.mode) == (current_spot.callsign, current_spot.freq_hz, current_spot.mode)
+                for c in app_state.visible_candidates(now)
+            ):
+                spot_status = "visible"
+            else:
+                spot_status = "hidden"
+            rig["spot_status"] = spot_status
+            rig["reliability_pct"] = current_spot.reliability_pct if current_spot else None
+        decision = app_state.evaluate_autotune(now)
         propagation = app_state.propagation.context if app_state.propagation else None
         propagation_verified = bool(
             propagation is not None
@@ -77,13 +96,13 @@ def _build_status(app_state: AppState) -> dict:
         )
         log4om_result = app_state.log4om_verification
         return {
-            "rig": rig_state_to_dict(app_state.current_rig_state),
+            "rig": rig,
             "autotune": {
                 "enabled": cfg.autotune.enabled,
                 "hold": cfg.autotune.hold,
                 # Zachování API klíče pro starší klienty; HOLD nemá časový limit.
                 "hold_remaining_seconds": None,
-                "autotune_remaining_seconds": _autotune_remaining_seconds(app_state),
+                "autotune_remaining_seconds": _autotune_remaining_seconds(app_state, now, current_spot is not None),
                 "min_hold_seconds": cfg.autotune.min_hold_seconds,
                 "min_reliability": cfg.autotune.min_reliability,
                 "min_reliability_delta": cfg.autotune.min_reliability_delta,
@@ -114,6 +133,7 @@ def _build_status(app_state: AppState) -> dict:
                 "autotune_blocked": False,
             },
             "last_decision": decision_to_dict(app_state.last_decision),
+            "autotune_block_reason": decision.reason if decision.action == "NONE" else None,
             "sources": [{
                 "name": app_state.source.name,
                 "status": app_state.grid.status,
@@ -378,33 +398,43 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                 return
 
             if path == "/api/autotune":
+                if not isinstance(payload, dict):
+                    self._send_json({"error": "Neplatné nastavení AUTO TUNE."}, status=400)
+                    return
+                updates = {}
+                for key in ("enabled", "hold"):
+                    if key in payload:
+                        if not isinstance(payload[key], bool):
+                            self._send_json({"error": f"Neplatná hodnota {key}."}, status=400)
+                            return
+                        updates[key] = payload[key]
+                for key in ("min_hold_seconds", "min_reliability_delta", "min_reliability"):
+                    if key not in payload:
+                        continue
+                    value = payload[key]
+                    valid = type(value) in (int, float) and 0 <= value <= sys.float_info.max
+                    if key == "min_reliability" and valid:
+                        valid = value <= 100 and int(value) == value
+                    if not valid:
+                        self._send_json({"error": f"Neplatná hodnota {key}."}, status=400)
+                        return
+                    updates[key] = int(value) if key == "min_reliability" else float(value)
                 with app_state.lock:
-                    cfg = app_state.autotune_engine.cfg
-                    # AUTO TUNE a HOLD jsou vzájemně výlučné (viz DoD) --
-                    # zapnutí jednoho vždy vypne druhý, ať přijdou v payloadu
-                    # v libovolném pořadí/kombinaci. Zpracujeme "enabled"
-                    # nejdřív, aby explicitní "hold": true v témže payloadu
-                    # (typicky odeslaném z GUI formuláře) mělo poslední
-                    # slovo, pokud by GUI omylem poslalo obě jako true.
-                    if "enabled" in payload:
-                        cfg.enabled = bool(payload["enabled"])
-                        if cfg.enabled:
-                            cfg.hold = False
-                    if "hold" in payload:
-                        cfg.hold = bool(payload["hold"])
-                        if cfg.hold:
-                            cfg.enabled = False
-                    if "min_hold_seconds" in payload:
-                        cfg.min_hold_seconds = float(payload["min_hold_seconds"])
-                    if "min_reliability_delta" in payload:
-                        cfg.min_reliability_delta = float(payload["min_reliability_delta"])
-                    if "min_reliability" in payload:
-                        cfg.min_reliability = int(payload["min_reliability"])
-                    # Uloží efektivní konfiguraci i při částečné aktualizaci.
-                    app_state.db.save_autotune_preferences(
-                        cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
-                        cfg.min_reliability,
-                    )
+                    if updates.get("hold"):
+                        updates["enabled"] = False
+                    elif updates.get("enabled"):
+                        updates["hold"] = False
+                    cfg = replace(app_state.config.autotune, **updates)
+                    try:
+                        app_state.db.save_autotune_preferences(
+                            cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
+                            cfg.min_reliability,
+                        )
+                    except sqlite3.Error:
+                        logger.exception("Uložení nastavení AUTO TUNE selhalo")
+                        self._send_json({"error": "Nastavení AUTO TUNE se nepodařilo uložit."}, status=500)
+                        return
+                    app_state.config.autotune = app_state.autotune_engine.cfg = cfg
             else:  # /api/filters
                 if not isinstance(payload, dict) or any(
                     key in payload and not isinstance(payload[key], list)

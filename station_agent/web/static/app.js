@@ -27,6 +27,7 @@ const state = {
 
 function tunedCandidate() {
   const rig = state.rig;
+  if (rig?.spot_status && rig.spot_status !== "visible") return null;
   return rig?.callsign && state.candidates.find((c) =>
     c.callsign === rig.callsign && c.freq_hz === rig.freq_hz && c.mode === rig.mode
     && state.modes.has(c.mode) && state.bands.has(c.band)
@@ -282,17 +283,23 @@ function renderRigStatus(status) {
   renderQsoAction();
   const liveBadge = status.rig_mode === "live" ? `<span class="live-badge">LIVE</span>` : "";
   if (!rig) {
-    el.innerHTML = `<span class="rig-primary">nenaladěno</span> ${liveBadge}`;
+    el.innerHTML = `<span class="rig-primary">stav přijímače neověřen</span> ${liveBadge}`;
     return;
   }
   const freqMode = `${(rig.freq_hz / 1e6).toFixed(3)} MHz · ${rig.mode}`;
   const call = rig.callsign ? ` · ${escapeHtml(rig.callsign)}` : "";
+  const spotLabels = {
+    missing: "spot chybí nebo vypršel",
+    unavailable: "spot nelze ověřit",
+    hidden: "spot je skrytý v seznamu",
+  };
+  const spotLabel = spotLabels[rig.spot_status];
   const country = rig.callsign ? (rig.country || "?") : "";
   const path = rig.bearing_deg == null
     ? ""
     : ` · bearing ${rig.bearing_deg.toFixed(0)}°`
       + (rig.rotator_bearing_deg == null ? "" : ` · rotátor ${rig.rotator_bearing_deg.toFixed(0)}°`);
-  const secondary = rig.callsign ? `${escapeHtml(country)}${path}` : "";
+  const secondary = spotLabel || (rig.callsign ? `${escapeHtml(country)}${path}` : "");
   el.innerHTML = `<span class="rig-primary">${freqMode}${call}</span> ${liveBadge}`
     + (secondary ? `<span class="rig-secondary">${secondary}</span>` : "");
 }
@@ -353,7 +360,12 @@ function renderLog4OMStatus(status) {
 
 function renderDecision(status) {
   const el = document.getElementById("autotune-decision");
-  const d = status.last_decision;
+  let d = status.last_decision;
+  if (status.autotune_block_reason) {
+    d = { action: "NONE", reason: status.autotune_block_reason };
+  } else if (d?.action === "NONE" && status.autotune_block_reason === null) {
+    d = { action: "NONE", reason: "Čekám na další cyklus AUTO TUNE." };
+  }
   if (!d) {
     el.textContent = "";
     return;
@@ -373,7 +385,7 @@ function renderDecision(status) {
   reasonEl.className = "decision-reason";
   reasonEl.textContent = d.reason;
   el.append(titleEl, reasonEl);
-  el.title = `Poslední rozhodnutí AUTO TUNE (${d.action}), zobrazeno ${new Date().toLocaleTimeString("cs-CZ")}`;
+  el.title = `Zobrazeno ${new Date().toLocaleTimeString("cs-CZ")}`;
 }
 
 function fillAutotuneForm(status) {

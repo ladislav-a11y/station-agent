@@ -199,6 +199,29 @@ class GridRuntimeTests(unittest.TestCase):
         self.assertEqual(self.state.visible_candidates(now=SAMPLE_TIME + 61), [])
         self.assertEqual(self.source.fetch.call_count, 1)
 
+    def test_newer_same_band_frequency_does_not_hide_evidence_of_current_spot(self):
+        base = json.loads(SAMPLE)["rows"][0]
+        newer = dict(base, Time="1100Z", Frequency="21021,1", Reliability="100")
+        self.state.config.autotune.enabled = True
+        self.state.config.autotune.min_reliability_delta = 0
+        self.state.config.autotune.min_hold_seconds = 120
+        self.source.fetch.return_value = parse_grid(payload(base))
+        self.state.refresh_candidates(SAMPLE_TIME)
+        self.assertEqual(self.state.run_autotune_cycle(SAMPLE_TIME).candidate.freq_hz, 21_020_000)
+        for order in ((newer, base), (base, newer)):
+            self.source.fetch.return_value = parse_grid(payload(*order))
+            self.assertEqual([c.freq_hz for c in self.state.refresh_candidates(SAMPLE_TIME + 60)], [21_021_100])
+            self.assertIn("doba držení", self.state.run_autotune_cycle(SAMPLE_TIME + 60).reason)
+            self.assertEqual(self.state.current_rig_state.reliability_pct, 100)
+        self.source.fetch.return_value = parse_grid(payload(newer))
+        self.state.refresh_candidates(SAMPLE_TIME + 61)
+        self.assertEqual(self.state.run_autotune_cycle(SAMPLE_TIME + 61).candidate.freq_hz, 21_021_100)
+
+    def test_nonempty_table_with_unreadable_rows_is_a_source_error(self):
+        snapshot = parse_grid(payload({"Callsign": "ZC4MK"}))
+        self.assertEqual(snapshot.status, "error")
+        self.assertIn("nelze přečíst žádný řádek", snapshot.error)
+
     def test_source_failure_discards_snapshot_and_blocks_autotune_until_recovery(self):
         self.state.config.autotune.enabled = True
         self.assertTrue(self.state.refresh_candidates(now=SAMPLE_TIME))
