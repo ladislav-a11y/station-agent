@@ -7,6 +7,7 @@ mohou lišit v jednotkách kHz, proto katalog používáme jako konzervativní k
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from station_agent.modes import normalize_mode
@@ -64,24 +65,32 @@ _ALL = frozenset({"CW", "DIGITAL", "SSB"})
 # vyhledání pravidla zahrnuta. Katalog je konzervativní provozní profil podle
 # IARU Region 1, nikoli tvrzení o úplné právní způsobilosti operátora.
 MODE_FREQUENCY_RULES: tuple[ModeFrequencyRule, ...] = (
-    ModeFrequencyRule("iaru-r1-2020-160m-1800-1838-narrow", 1_800_000, 1_838_000, _NARROW, 500),
+    ModeFrequencyRule("iaru-r1-2020-160m-1800-1810-narrow", 1_800_000, 1_810_000, _NARROW, 500),
+    ModeFrequencyRule("iaru-r1-2020-160m-1810-1838-cw", 1_810_000, 1_838_000, _CW, 200),
     ModeFrequencyRule("iaru-r1-2020-160m-1838-2000-all", 1_838_000, 2_000_000, _ALL, 2700),
-    ModeFrequencyRule("iaru-r1-2020-80m-3500-3600-narrow", 3_500_000, 3_600_000, _NARROW, 2700),
+    ModeFrequencyRule("iaru-r1-2020-80m-3500-3570-cw", 3_500_000, 3_570_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-80m-3570-3600-narrow", 3_570_000, 3_600_000, _NARROW, 500),
     ModeFrequencyRule("iaru-r1-2020-80m-3600-3800-all", 3_600_000, 3_800_000, _ALL, 2700),
     ModeFrequencyRule("iaru-r1-2020-60m-5351-5366-all", 5_351_000, 5_366_000, _ALL, 2700),
     ModeFrequencyRule("iaru-r1-2020-40m-7000-7040-cw", 7_000_000, 7_040_000, _CW, 500),
     ModeFrequencyRule("iaru-r1-2020-40m-7040-7050-narrow", 7_040_000, 7_050_000, _NARROW, 2700),
     ModeFrequencyRule("iaru-r1-2020-40m-7050-7200-all", 7_050_000, 7_200_000, _ALL, 2700),
-    ModeFrequencyRule("iaru-r1-2020-30m-10100-10150-narrow", 10_100_000, 10_150_000, _NARROW, 500),
-    ModeFrequencyRule("iaru-r1-2020-20m-14000-14100-narrow", 14_000_000, 14_100_000, _NARROW, 2700),
+    ModeFrequencyRule("iaru-r1-2020-30m-10100-10130-cw", 10_100_000, 10_130_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-30m-10130-10150-narrow", 10_130_000, 10_150_000, _NARROW, 500),
+    ModeFrequencyRule("iaru-r1-2020-20m-14000-14070-cw", 14_000_000, 14_070_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-20m-14070-14100-narrow", 14_070_000, 14_100_000, _NARROW, 500),
     ModeFrequencyRule("iaru-r1-2020-20m-14100-14350-all", 14_100_000, 14_350_000, _ALL, 2700),
-    ModeFrequencyRule("iaru-r1-2020-17m-18068-18111-narrow", 18_068_000, 18_111_000, _NARROW, 500),
+    ModeFrequencyRule("iaru-r1-2020-17m-18068-18095-cw", 18_068_000, 18_095_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-17m-18095-18111-narrow", 18_095_000, 18_111_000, _NARROW, 500),
     ModeFrequencyRule("iaru-r1-2020-17m-18111-18168-all", 18_111_000, 18_168_000, _ALL, 2700),
-    ModeFrequencyRule("iaru-r1-2020-15m-21000-21125-narrow", 21_000_000, 21_125_000, _NARROW, 2700),
-    ModeFrequencyRule("iaru-r1-2020-15m-21125-21450-all", 21_125_000, 21_450_000, _ALL, 2700),
-    ModeFrequencyRule("iaru-r1-2020-12m-24890-24931-narrow", 24_890_000, 24_931_000, _NARROW, 500),
+    ModeFrequencyRule("iaru-r1-2020-15m-21000-21070-cw", 21_000_000, 21_070_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-15m-21070-21151-narrow", 21_070_000, 21_151_000, _NARROW, 2700),
+    ModeFrequencyRule("iaru-r1-2020-15m-21151-21450-all", 21_151_000, 21_450_000, _ALL, 2700),
+    ModeFrequencyRule("iaru-r1-2020-12m-24890-24915-cw", 24_890_000, 24_915_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-12m-24915-24931-narrow", 24_915_000, 24_931_000, _NARROW, 500),
     ModeFrequencyRule("iaru-r1-2020-12m-24931-24990-all", 24_931_000, 24_990_000, _ALL, 2700),
-    ModeFrequencyRule("iaru-r1-2020-10m-28000-28300-narrow", 28_000_000, 28_300_000, _NARROW, 2700),
+    ModeFrequencyRule("iaru-r1-2020-10m-28000-28070-cw", 28_000_000, 28_070_000, _CW, 200),
+    ModeFrequencyRule("iaru-r1-2020-10m-28070-28300-narrow", 28_070_000, 28_300_000, _NARROW, 2700),
     ModeFrequencyRule("iaru-r1-2020-10m-28300-29700-all", 28_300_000, 29_700_000, _ALL, 2700),
     ModeFrequencyRule("iaru-r1-2020-6m-50000-54000-all", 50_000_001, 54_000_000, _ALL, 2700),
 )
@@ -122,14 +131,13 @@ def validate_mode_frequency(
         occupied_upper = freq_hz if lower_sideband else freq_hz + rule.max_bandwidth_hz
         if occupied_lower < rule.lower_hz or occupied_upper > rule.upper_hz:
             return ModeFrequencyValidation(False, band, normalized, rule.rule_id, "obsazené spektrum SSB přesahuje hranici segmentu", rule.source_revision)
-        for digital_mode, bands in DIGITAL_DIAL_FREQUENCIES_HZ.items():
-            for dial_hz in bands.get(band, []):
-                if abs(freq_hz - dial_hz) <= SSB_DIGITAL_GUARD_HZ:
-                    return ModeFrequencyValidation(
-                        False, band, normalized, rule.rule_id,
-                        f"SSB je v ochranném okně ±5 kHz od {digital_mode} {dial_hz} Hz",
-                        rule.source_revision,
-                    )
+        for digital_mode, dial_hz in _digital_dials(band):
+            if abs(freq_hz - dial_hz) <= SSB_DIGITAL_GUARD_HZ:
+                return ModeFrequencyValidation(
+                    False, band, normalized, rule.rule_id,
+                    f"SSB je v ochranném okně ±5 kHz od {digital_mode} {dial_hz} Hz",
+                    rule.source_revision,
+                )
 
     return ModeFrequencyValidation(True, band, normalized, rule.rule_id, "kombinace odpovídá provoznímu segmentu", rule.source_revision)
 
@@ -193,13 +201,32 @@ DIGITAL_DIAL_FREQUENCIES_HZ: dict[str, dict[str, list[int]]] = {
     },
 }
 
-def infer_digital_mode(freq_hz: int) -> str:
-    """Vyber nejbližší známou FT8/FT4 dial frekvenci v audio okně."""
-    band = freq_to_band(freq_hz)
-    matches = [
-        (freq_hz - dial, mode)
-        for mode in ("FT8", "FT4")
-        for dial in DIGITAL_DIAL_FREQUENCIES_HZ[mode].get(band, [])
-        if 0 <= freq_hz - dial <= 4_000
-    ]
-    return min(matches, key=lambda match: match[0])[1] if matches else "OTHER_DIGITAL"
+def _digital_dials(band: str) -> Iterator[tuple[str, int]]:
+    for mode, bands in DIGITAL_DIAL_FREQUENCIES_HZ.items():
+        for dial in bands.get(band, []):
+            yield mode, dial
+
+
+def resolve_spot_mode(freq_hz: int, mode: str, *, sideband: str | None = None) -> str:
+    """Uprav hlášený mód podle segmentu a známých digitálních kmitočtů."""
+    digital = validate_mode_frequency(freq_hz, "OTHER_DIGITAL")
+    if digital.band is None:
+        return mode
+    if not digital.valid and validate_mode_frequency(freq_hz, "CW").valid:
+        return "CW"
+
+    offsets = [(name, freq_hz - dial) for name, dial in _digital_dials(digital.band)]
+    offsets.sort(key=lambda match: abs(match[1]))
+    # Přesná dial frekvence má přednost. V překryvu audio oken ponecháme
+    # hlášený digitální mód, pokud odpovídá některému z nich.
+    exact = [name for name, offset in offsets if offset == 0]
+    expected = exact or [name for name, offset in offsets if 0 < offset <= 4_000]
+    if expected:
+        return mode if mode in expected else expected[0]
+
+    if mode == "SSB" and not validate_mode_frequency(freq_hz, mode, sideband=sideband).valid:
+        return next(
+            (name for name, offset in offsets if abs(offset) <= SSB_DIGITAL_GUARD_HZ),
+            "OTHER_DIGITAL",
+        )
+    return mode

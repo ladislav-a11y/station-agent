@@ -21,7 +21,7 @@ Windows DX asistent pro příjem s IC-7300 a Hamlib/rigctld. Seznam stanic čte 
 
 Pro každou kombinaci značky, pásma a módu se použije nejnovější řádek v limitu `spot_max_age_minutes`. Výchozí řazení je podle Reliability sestupně a při shodě podle času od nejnovějšího. Neznámá Reliability se zobrazuje jako „?“.
 
-AUTO TUNE používá `autotune.min_reliability` a `autotune.min_reliability_delta`. Přeladění respektuje HOLD, minimální dobu držení, aktivní filtry, kontrolu historie a kontrolu pásmového plánu. Kandidát bez známé Reliability je způsobilý pouze pro ruční ladění. **Naladit přijímač** zapne HOLD a vypne AUTO TUNE. Pro SSB obě cesty používají USB nebo LSB z pole Modulation Type, je-li uvedeno. Station Agent ovládá výhradně frekvenci a mód přijímače. Hodnota **Rotátor** je přepočet SP pro ruční nastavení.
+AUTO TUNE používá `autotune.min_reliability` a `autotune.min_reliability_delta`. Přeladění respektuje HOLD, minimální dobu držení, aktivní filtry, kontrolu historie a kontrolu pásmového plánu. Kandidát bez známé Reliability je způsobilý pouze pro ruční ladění. Tlačítko **Naladit** v řádku nastaví frekvenci a mód a po úspěchu zapne HOLD. HOLD se uvolní tlačítkem **Vypnout HOLD** nebo zapnutím AUTO TUNE. Mód opravený podle frekvence je v tabulce podtržený a používá se i pro filtry a ladění. Pro SSB obě cesty používají USB nebo LSB z pole Modulation Type, je-li uvedeno. Naladěnou stanici lze ručně zapsat v panelu **Historie QSO**. Hodnota **Rotátor** je přepočet SP pro ruční nastavení.
 
 Starší `config.yaml` lze ponechat. Sekce `sources`, `polling`, `qrz` a `notifications` se ignorují. Staré klíče `scoring.min_score`, `scoring.spot_max_age_minutes` a `autotune.min_score_delta` jsou kompatibilní s novým nastavením.
 

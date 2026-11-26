@@ -36,9 +36,9 @@ class FixtureGridSource:
     def fetch(self):
         now = time.time()
         return GridSnapshot((
-            Candidate("ZS6DEF", 7_030_000, "CW", "40m", now, "South Africa", 100, 146, 10, "G4XYZ"),
-            Candidate("JA1XYZ", 14_195_000, "SSB", "20m", now, "Japan", 95, 38, 8, "OK1KT"),
-            Candidate("VK3ABC", 21_074_000, "FT8", "15m", now, "Australia", 94, 77, 7, "DL2ABC"),
+            Candidate("ZS6DEF", 7_030_000, "CW", "40m", now, "South Africa", 100, 146, reporter="G4XYZ"),
+            Candidate("JA1XYZ", 14_195_000, "SSB", "20m", now, "Japan", 95, 38, reporter="OK1KT"),
+            Candidate("VK3ABC", 21_074_000, "FT8", "15m", now, "Australia", 94, 77, reporter="DL2ABC"),
         ), status="ok")
 
 
@@ -209,7 +209,7 @@ assert.equal(
         self.assertIn('fetch("/api/shutdown"', script)
         self.assertIn("window.confirm(", script)
 
-    def test_autotune_and_hold_use_labels_with_ok_controls_and_reset_manual_selection(self):
+    def test_autotune_and_hold_use_labeled_controls(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
         self.assertIn('<span class="autotune-mode-name">AUTO TUNE</span>', page)
@@ -225,12 +225,11 @@ assert.equal(
     def test_gui_clarity_layout_uses_disclosures_and_explicit_action_labels(self):
         """Regrese k přehlednosti GUI (viz AUDIT_ITERATION_1.md): legenda a
         propagační výhled jsou schované za <details>, ne trvale zabírají
-        místo v hlavním pracovním toku; AUTO TUNE/HOLD tlačítka a akce nad
-        kandidáty mají popisné texty místo generického "OK"/"NALADIT"."""
+        místo v hlavním pracovním toku. Tlačítka mají popisné texty."""
         _, _, html = self._get("/")
         page = html.decode("utf-8")
 
-        # Legenda stavu zdrojů/skóre je collapsible, ne trvalý panel.
+        # Legenda stavu zdrojů je v rozbalovacím panelu.
         self.assertIn('<details class="panel legend">', page)
         self.assertIn("Nápověda k barvám a stavům", page)
 
@@ -244,8 +243,6 @@ assert.equal(
         self.assertIn('<details class="autotune-settings">', page)
         self.assertIn("Nastavení ladění", page)
 
-        # Akce nad kandidáty mají popisné texty, ne technický žargon.
-        self.assertIn("Naladit přijímač", page)
         self.assertIn("Zapsat do místní historie", page)
         self.assertIn('title="Neukládá QSO do Log4OM2"', page)
 
@@ -329,7 +326,7 @@ assert.equal(
         """DoD layout ověření:
         1. Oblast kandidátů (.candidates-panel, #candidates-table) se vejde
            do svého rámečku i při mnoha providerech a všech zvolených módech:
-           globální box-sizing: border-box, max-width: 100%, overflow-x: auto,
+           globální box-sizing: border-box, max-width: 100%,
            table-layout: fixed, buňky s overflow-wrap: break-word a word-break: break-word.
         2. Zobrazené skryté nastavení (.autotune-settings, #autotune-form) se
            vejde do rámečku AUTO TUNE: flex-wrap: wrap, max-width: 100% na
@@ -348,7 +345,6 @@ assert.equal(
         # Rámeček kandidátů
         panel_rule = stylesheet[stylesheet.index(".candidates-panel {"):stylesheet.index("}", stylesheet.index(".candidates-panel {"))]
         self.assertIn("max-width: 100%", panel_rule)
-        self.assertIn("overflow-x: auto", panel_rule)
         self.assertIn("min-width: 0", panel_rule)
 
         table_rule = stylesheet[stylesheet.index("#candidates-table {"):stylesheet.index("}", stylesheet.index("#candidates-table {"))]
@@ -371,22 +367,17 @@ assert.equal(
         input_rule = stylesheet[stylesheet.index("#autotune-form input {"):stylesheet.index("}", stylesheet.index("#autotune-form input {"))]
         self.assertIn("max-width: 100%", input_rule)
 
-    def test_gui_candidate_actions_use_selection_bar(self):
-        """Kandidáti (AUDIT_ITERATION_1.md §4): pevný pruh "Vybraný kandidát:
-        žádný" / "Vybraný: CALL · frekvence · mód", primární akce Naladit
-        přijímač, sekundární Zapsat do místní historie s popiskem, detail
-        skóre přes tlačítko v řádku (ne poklepáním) a zkrácené názvy zdrojů
-        v buňce s plným seznamem v tooltipu."""
+    def test_gui_candidate_actions_use_row_buttons_and_mark_corrected_modes(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
-        self.assertIn('<div class="selection-bar">', page)
-        self.assertIn("Vybraný kandidát: žádný", page)
-        self.assertIn("neukládá QSO do Log4OM2", page)
+        self.assertIn('<th scope="col">Ladění</th>', page)
+        self.assertNotIn('id="tune-button"', page)
+        self.assertNotIn("Důvody skóre", page)
 
         _, _, javascript = self._get("/app.js")
         script = javascript.decode("utf-8")
-        self.assertIn('selectedEl.textContent = "Vybraný kandidát: žádný"', script)
-        self.assertIn("Vybraný: <strong>${escapeHtml(state.selected.callsign)}</strong>", script)
+        self.assertIn('tuneButton.addEventListener("click", () => tuneCandidate(c))', script)
+        self.assertIn('title="mód opraven podle frekvence"', script)
         self.assertNotIn("Důvody skóre", script)
 
     def test_gui_status_indicators_combine_icon_and_text(self):
@@ -413,17 +404,20 @@ const document = { getElementById(id) { return {
   addEventListener(event, callback) { listeners[id + ":" + event] = callback; }
 }; }};
 const calls = [];
+let hold = false;
 controls.bind({
   document,
-  clearCandidateSelection() { calls.push(["clear"]); },
+  isHoldActive() { return hold; },
   updateAutotune(payload) { calls.push(["update", payload]); }
 });
 listeners["at-enabled-ok:click"]();
 listeners["at-hold-ok:click"]();
+hold = true;
+listeners["at-hold-ok:click"]();
 const expected = [
-  ["clear"],
   ["update", {enabled: true, hold: false}],
-  ["update", {enabled: false, hold: true}]
+  ["update", {enabled: false, hold: true}],
+  ["update", {hold: false}]
 ];
 if (JSON.stringify(calls) !== JSON.stringify(expected)) {
   throw new Error("Unexpected click effects: " + JSON.stringify(calls));
@@ -463,13 +457,14 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         first = data["candidates"][0]
         for key in (
             "callsign", "freq_hz", "mode", "band", "country",
-            "bearing_deg", "age_seconds", "reliability_pct", "ranking", "reporter", "note",
+            "bearing_deg", "age_seconds", "reliability_pct", "mode_corrected", "reporter", "note",
         ):
             self.assertIn(key, first)
         self.assertNotIn("locator", first)
         self.assertNotIn("locator_source", first)
         self.assertNotIn("locator_reason", first)
         self.assertNotIn("score", first)
+        self.assertNotIn("ranking", first)
         self.assertNotIn("distance_km", first)
 
     def test_status_endpoint_reports_bands_modes_and_autotune(self):

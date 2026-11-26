@@ -16,10 +16,10 @@ class Candidate:
     country: str | None = None
     reliability_pct: float | None = None
     bearing_deg: float | None = None
-    ranking: float | None = None
     reporter: str = ""
     note: str = ""
     sideband: str | None = None
+    mode_corrected: bool = False
 
     @property
     def age_seconds(self) -> float:

@@ -138,7 +138,6 @@ h1 {
   grid-area: candidates;
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
 }
 .filters { grid-area: filters; min-width: 0; max-width: 100%; }
 .autotune { grid-area: autotune; min-width: 0; max-width: 100%; }
@@ -208,13 +207,6 @@ h1 {
   font-size: 1.05rem;
 }
 
-.candidates-panel h2::after {
-  content: "  •  vyberte stanici pro další akci";
-  color: color-mix(in srgb, CanvasText 55%, Canvas);
-  font-size: 0.75rem;
-  font-weight: 400;
-}
-
 .filter-summary {
   margin: 0 0 0.75rem;
   padding: 0.4rem 0.6rem;
@@ -268,14 +260,6 @@ h1 {
 .legend-dot-pending { background: #8884; border-color: #999; }
 .legend-dot-error { background: #c6282844; border-color: #c62828; }
 
-.secondary-button {
-  opacity: 0.85;
-}
-
-.secondary-button:disabled {
-  opacity: 0.4;
-}
-
 .autotune-settings {
   margin-bottom: 0.75rem;
   max-width: 100%;
@@ -307,6 +291,9 @@ h1 {
 .filter-group label {
   white-space: nowrap;
 }
+
+#log4om-filter-group[hidden] { display: none; }
+#log4om-filter-group label { white-space: normal; }
 
 #mode-filters,
 #band-filters {
@@ -477,19 +464,20 @@ th, td {
 
 #candidates-table th,
 #candidates-table td {
+  padding-inline: 0.3rem;
   overflow-wrap: break-word;
   word-break: break-word;
 }
 
-#candidates-table th:nth-child(1) { width: 11%; }
-#candidates-table th:nth-child(2) { width: 20%; }
-#candidates-table th:nth-child(3) { width: 12%; }
-#candidates-table th:nth-child(4) { width: 8%; }
-#candidates-table th:nth-child(5) { width: 10%; }
-#candidates-table th:nth-child(6) { width: 11%; }
-#candidates-table th:nth-child(7) { width: 8%; }
+#candidates-table th:nth-child(1) { width: 5rem; }
+#candidates-table th:nth-child(2) { width: 10%; }
+#candidates-table th:nth-child(4) { width: 14%; }
+#candidates-table th:nth-child(5) { width: 8%; }
+#candidates-table th:nth-child(6) { width: 9%; }
+#candidates-table th:nth-child(7) { width: 10%; }
 #candidates-table th:nth-child(8) { width: 8%; }
-#candidates-table th:nth-child(9) { width: 12%; }
+#candidates-table th:nth-child(9) { width: 8%; }
+#candidates-table th:nth-child(10) { width: 9%; }
 
 /* Připnuté záhlaví tabulky kandidátů pod připnutou hlavičkou aplikace;
    --app-header-height nastavuje app.js syncHeaderHeight(). */
@@ -516,74 +504,39 @@ th, td {
 #reliability-sort span::after { content: " ▼"; }
 th[aria-sort="ascending"] #reliability-sort span::after { content: " ▲"; }
 
-tr.candidate-row {
-  cursor: pointer;
-}
-
 tr.candidate-row:hover {
   background: #8882;
-}
-
-tr.candidate-row.selected {
-  background: #1976d244;
-  outline: 2px solid #1976d2aa;
-  outline-offset: -2px;
 }
 
 .hint {
   font-size: 0.85rem;
   opacity: 0.75;
-  margin: 0 0 0.5rem;
+  margin: 0.4rem 0;
 }
 
-/* Pevný pruh nad tabulkou: co je vybrané + akce nad výběrem. */
-.selection-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  margin-bottom: 0.5rem;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid var(--border);
-  border-radius: 0.5rem;
-  background: color-mix(in srgb, CanvasText 4%, Canvas);
-}
-
-.tune-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.75rem;
-}
-
-.tune-controls button {
-  min-height: 2.2rem;
-}
-
-#tune-button {
+.row-tune {
+  min-height: 2rem;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid #1565c0;
+  border-radius: 0.35rem;
+  background: #1565c0;
+  color: white;
   font-weight: 700;
-  border: 1px solid #1976d2;
-  background: color-mix(in srgb, #1976d2 18%, Canvas);
+  white-space: nowrap;
+  cursor: pointer;
 }
 
-#tune-button:disabled {
+.row-tune:hover:not(:disabled) { background: #0d47a1; }
+
+.row-tune:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
 
-.secondary-note {
-  font-size: 0.75rem;
-  opacity: 0.7;
-}
-
-.tune-selected {
-  font-family: monospace;
-  font-size: 0.9rem;
-}
-
-.tune-selected.has-selection {
-  color: #1976d2;
+.corrected-mode {
+  text-decoration: underline dotted;
+  text-underline-offset: 0.2em;
+  cursor: help;
 }
 
 .tune-result {
@@ -658,11 +611,6 @@ tr.candidate-row.selected {
     grid-column: 1 / -1;
   }
 
-  .selection-bar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
   .dashboard > .panel {
     margin-top: 0.75rem;
   }
@@ -689,10 +637,6 @@ tr.candidate-row.selected {
     table-layout: auto;
   }
 
-  .candidates-panel h2::after {
-    display: block;
-    margin-top: 0.2rem;
-  }
 }
 
 .event-list {

@@ -14,6 +14,7 @@ def candidate_to_dict(candidate: Candidate) -> dict:
         "freq_hz": candidate.freq_hz,
         "freq_mhz": candidate.freq_hz / 1_000_000,
         "mode": candidate.mode,
+        "mode_corrected": candidate.mode_corrected,
         "band": candidate.band,
         "country": candidate.country,
         "age_seconds": round(candidate.age_seconds, 1),
@@ -21,7 +22,6 @@ def candidate_to_dict(candidate: Candidate) -> dict:
         "reliability_pct": candidate.reliability_pct,
         "bearing_deg": bearing,
         "rotator_bearing_deg": round(rotator_bearing_deg(bearing), 1) if bearing is not None else None,
-        "ranking": candidate.ranking,
         "reporter": candidate.reporter,
         "note": candidate.note,
     }

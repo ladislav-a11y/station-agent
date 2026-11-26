@@ -99,10 +99,10 @@ class AutoTuneEngineTests(unittest.TestCase):
         decision = engine.decide([make_candidate("OK1ABC", None)], current=None)
         self.assertEqual(decision.action, "NONE")
 
-    def test_reliability_first_then_newest_ignores_ranking(self):
+    def test_reliability_first_then_newest(self):
         engine = AutoTuneEngine(AutoTuneConfig(enabled=True, min_reliability=50))
         newest = make_candidate("W1AW", 70)
-        older = replace(newest, callsign="OK1ABC", last_seen=newest.last_seen - 1, ranking=100)
+        older = replace(newest, callsign="OK1ABC", last_seen=newest.last_seen - 1)
         newer_but_weaker = replace(newest, callsign="JA1XYZ", last_seen=newest.last_seen + 1, reliability_pct=69)
         decision = engine.decide([older, newer_but_weaker, newest], current=None)
         self.assertIs(decision.candidate, newest)

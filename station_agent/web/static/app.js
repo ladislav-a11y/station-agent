@@ -19,12 +19,18 @@ const state = {
   bands: new Set(BAND_ORDER),
   candidates: [],
   reliabilityAscending: false,
-  selected: null, // {callsign, freq_hz, mode} vybraného kandidáta pro NALADIT
+  rig: null,
+  tunePending: false,
+  qsoPending: false,
   presets: [],
 };
 
-function sameCandidateKey(a, b) {
-  return !!a && !!b && a.callsign === b.callsign && a.freq_hz === b.freq_hz && a.mode === b.mode;
+function tunedCandidate() {
+  const rig = state.rig;
+  return rig?.callsign && state.candidates.find((c) =>
+    c.callsign === rig.callsign && c.freq_hz === rig.freq_hz && c.mode === rig.mode
+    && state.modes.has(c.mode) && state.bands.has(c.band)
+  );
 }
 
 function fmtFreqMhz(freqHz) {
@@ -90,22 +96,12 @@ function fmtAgeDetailed(seconds) {
   return `${hours} hodin`;
 }
 
-function renderTuneControls() {
-  const button = document.getElementById("tune-button");
-  const qsoButton = document.getElementById("qso-button");
-  const selectedEl = document.getElementById("tune-selected");
-  // Pevný pruh nad tabulkou: vždy říká, s čím budou akce pracovat.
-  if (state.selected) {
-    button.disabled = false;
-    qsoButton.disabled = false;
-    selectedEl.innerHTML = `Vybraný: <strong>${escapeHtml(state.selected.callsign)}</strong> · ${fmtFreqMhz(state.selected.freq_hz)} · ${MODE_LABELS[state.selected.mode] ?? state.selected.mode}`;
-    selectedEl.classList.add("has-selection");
-  } else {
-    button.disabled = true;
-    qsoButton.disabled = true;
-    selectedEl.textContent = "Vybraný kandidát: žádný";
-    selectedEl.classList.remove("has-selection");
-  }
+function renderQsoAction() {
+  const candidate = tunedCandidate();
+  document.getElementById("qso-button").disabled = !candidate || state.tunePending || state.qsoPending;
+  document.getElementById("qso-target").textContent = candidate
+    ? `${candidate.callsign} · ${fmtFreqMhz(candidate.freq_hz)} · ${MODE_LABELS[candidate.mode] ?? candidate.mode}`
+    : "Nalaď stanici z tabulky.";
 }
 
 // Souhrn nad rychlými filtry: kolik kandidátů je právě vidět a kolik
@@ -117,21 +113,6 @@ function renderFilterSummary(shownCount) {
   el.textContent = `Zobrazeno ${shownCount} z ${state.candidates.length} kandidátů · pásma ${bandsActive}/${BAND_ORDER.length} · módy ${modesActive}/${MODE_ORDER.length}`;
 }
 
-function selectCandidate(c) {
-  state.selected = sameCandidateKey(state.selected, c)
-    ? null
-    : { callsign: c.callsign, freq_hz: c.freq_hz, mode: c.mode, band: c.band, bearing_deg: c.bearing_deg };
-  renderCandidates();
-  renderTuneControls();
-}
-
-function clearCandidateSelection() {
-  if (!state.selected) return;
-  state.selected = null;
-  renderCandidates();
-  renderTuneControls();
-}
-
 function renderCandidates() {
   const tbody = document.getElementById("candidates-body");
   tbody.innerHTML = "";
@@ -139,46 +120,44 @@ function renderCandidates() {
     (c) => state.modes.has(c.mode) && state.bands.has(c.band)
   );
 
-  // Pokud vybraný kandidát mezi aktuálně zobrazenými (např. po refreshi
-  // nebo změně filtrů) už není, výběr zrušíme -- tlačítko NALADIT nesmí
-  // zůstat aktivní pro kandidáta, který v seznamu už neexistuje.
-  if (state.selected && !filtered.some((c) => sameCandidateKey(c, state.selected))) {
-    state.selected = null;
-  }
   renderFilterSummary(filtered.length);
+  renderQsoAction();
 
   if (filtered.length === 0) {
     const tr = document.createElement("tr");
     tr.className = "empty-row";
-    tr.innerHTML = `<td colspan="9">Žádní kandidáti pro aktuální filtry.</td>`;
+    tr.innerHTML = `<td colspan="10">Žádní kandidáti pro aktuální filtry.</td>`;
     tbody.appendChild(tr);
-    renderTuneControls();
     return;
   }
 
   for (const c of filtered.sort(compareDisplayedCandidates)) {
     const row = document.createElement("tr");
-    const isSelected = sameCandidateKey(state.selected, c);
-    row.className = "candidate-row" + (isSelected ? " selected" : "");
+    row.className = "candidate-row";
     const reliability = c.reliability_pct == null ? "?" : `${c.reliability_pct}%`;
     const bearing = c.bearing_deg == null ? "–" : `${c.bearing_deg}°`;
     const rotatorBearing = c.rotator_bearing_deg == null ? "–" : `${c.rotator_bearing_deg}°`;
+    const mode = escapeHtml(MODE_LABELS[c.mode] ?? c.mode);
+    const modeContent = c.mode_corrected
+      ? `<abbr class="corrected-mode" title="mód opraven podle frekvence">${mode}</abbr>`
+      : mode;
     row.innerHTML = `
+      <td><button type="button" class="row-tune" aria-label="Naladit ${escapeHtml(c.callsign)}">Naladit</button></td>
       <td><strong>${escapeHtml(c.callsign)}</strong></td>
       <td>${escapeHtml(c.country || "?")}</td>
       <td>${fmtFreqMhz(c.freq_hz)}</td>
-      <td>${MODE_LABELS[c.mode] ?? c.mode}</td>
+      <td>${modeContent}</td>
       <td title="Spot je starý ${fmtAgeDetailed(c.age_seconds)}">${fmtAge(c.age_seconds)}</td>
       <td><span class="reliability-badge ${reliabilityClass(c.reliability_pct)}">${reliability}</span></td>
       <td>${bearing}</td>
       <td><strong>${rotatorBearing}</strong></td>
       <td>${escapeHtml(c.reporter || "–")}</td>
     `;
+    const tuneButton = row.querySelector(".row-tune");
+    tuneButton.disabled = state.tunePending;
+    tuneButton.addEventListener("click", () => tuneCandidate(c));
     tbody.appendChild(row);
-    row.addEventListener("click", () => selectCandidate(c));
   }
-
-  renderTuneControls();
 }
 
 async function postFilters() {
@@ -239,6 +218,8 @@ async function refreshCandidates() {
 function renderRigStatus(status) {
   const el = document.getElementById("rig-status");
   const rig = status.rig;
+  state.rig = rig;
+  renderQsoAction();
   const liveBadge = status.rig_mode === "live" ? `<span class="live-badge">LIVE</span>` : "";
   if (!rig) {
     el.innerHTML = `<span class="rig-primary">nenaladěno</span> ${liveBadge}`;
@@ -356,6 +337,7 @@ function renderAutotuneState(status) {
   };
   document.getElementById("at-enabled-control").classList.toggle("active", autotuneModeState.enabled);
   document.getElementById("at-hold-control").classList.toggle("active", autotuneModeState.hold);
+  document.getElementById("at-hold-ok").textContent = autotuneModeState.hold ? "Vypnout HOLD" : "Zapnout HOLD";
   if (status.autotune.enabled && status.autotune.autotune_remaining_seconds != null) {
     autotuneCountdownBase = { remainingSeconds: status.autotune.autotune_remaining_seconds, capturedAtMs: Date.now() };
   } else {
@@ -406,17 +388,41 @@ function syncHeaderHeight() {
 }
 
 let statusLoaded = false;
+let tuningQueue = Promise.resolve();
+let tuningRevision = 0;
+let pendingTuningRequests = 0;
+
+function renderTuningStatus(status) {
+  renderRigStatus(status);
+  renderDecision(status);
+  renderAutotuneState(status);
+}
+
+function postTuning(path, payload) {
+  tuningRevision++;
+  pendingTuningRequests++;
+  const request = tuningQueue.then(async () => {
+    const res = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    const status = await res.json();
+    if (status.autotune) renderTuningStatus(status);
+    return { ok: res.ok, status };
+  }).finally(() => pendingTuningRequests--);
+  tuningQueue = request.catch(() => {});
+  return request;
+}
 
 async function refreshStatus() {
+  const revision = tuningRevision;
+  const wasIdle = pendingTuningRequests === 0;
   try {
     const res = await fetch("/api/status");
     const status = await res.json();
-    renderRigStatus(status);
+    if (wasIdle && revision === tuningRevision) renderTuningStatus(status);
     renderSourcesStatus(status);
     renderLog4OMStatus(status);
     renderPropagation(status);
-    renderDecision(status);
-    renderAutotuneState(status);
     const log4omFilter = document.getElementById("exclude-worked-qsos");
     log4omFilter.checked = Boolean(status.log4om_verification.filter_enabled);
     log4omFilter.disabled = !status.log4om_verification.configured;
@@ -449,46 +455,50 @@ document.getElementById("reliability-sort").addEventListener("click", (event) =>
   renderCandidates();
 });
 
-document.getElementById("tune-button").addEventListener("click", async () => {
-  const candidate = state.selected;
-  if (!candidate) return; // obrana navíc -- tlačítko je bez výběru disabled
-
-  const button = document.getElementById("tune-button");
-  button.disabled = true;
-  renderTuneResult(`Ladím na ${candidate.callsign}...`, false);
+async function tuneCandidate({ callsign, freq_hz, mode }) {
+  if (state.tunePending) return;
+  state.tunePending = true;
+  for (const button of document.querySelectorAll(".row-tune")) button.disabled = true;
+  renderQsoAction();
+  renderTuneResult(`Ladím na ${callsign}…`, false);
   try {
-    const res = await fetch("/api/tune", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(candidate),
-    });
-    const status = await res.json();
-    renderRigStatus(status);
-    renderDecision(status);
-    renderAutotuneState(status);
-    state.selected = null;
-    renderCandidates();
-    const tuned = res.ok && status.last_decision?.action === "TUNE";
-    const reason = status.error || status.last_decision?.reason;
-    renderTuneResult(reason || (tuned ? "Naladěno." : "Naladění selhalo."), !tuned);
+    const { ok, status } = await postTuning("/api/tune", { callsign, freq_hz, mode });
+    const tuned = ok && status.last_decision?.action === "TUNE";
+    renderTuneResult(tuned ? `Naladěno na ${callsign}.` : status.error || "Naladění selhalo.", !tuned);
   } catch (err) {
-    console.error("NALADIT selhalo", err);
-    renderTuneResult(`Naladění selhalo: ${err}`, true);
+    console.error("Ruční naladění selhalo", err);
+    renderTuneResult("Naladění selhalo. Server neodpověděl.", true);
   } finally {
-    renderTuneControls();
+    state.tunePending = false;
+    for (const button of document.querySelectorAll(".row-tune")) button.disabled = false;
+    renderQsoAction();
   }
-});
+}
 
 document.getElementById("qso-button").addEventListener("click", async () => {
-  const candidate = state.selected;
+  const candidate = tunedCandidate();
   if (!candidate) return;
-  const res = await fetch("/api/qso/history", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(candidate),
-  });
-  renderTuneResult(res.ok ? `QSO ${candidate.callsign} bylo zapsáno do lokální historie.` : "Zápis QSO selhal.", !res.ok);
-  if (res.ok) refreshQsoHistory();
+  const { callsign, freq_hz, mode, band } = candidate;
+  const result = document.getElementById("qso-result");
+  state.qsoPending = true;
+  renderQsoAction();
+  let saved = false;
+  try {
+    const res = await fetch("/api/qso/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callsign, freq_hz, mode, band }),
+    });
+    saved = res.ok;
+    if (saved) refreshQsoHistory();
+  } catch (err) {
+    console.error("Zápis QSO selhal", err);
+  } finally {
+    result.textContent = saved ? `QSO ${callsign} bylo zapsáno do místní historie.` : "Zápis QSO selhal.";
+    result.className = `tune-result ${saved ? "tune-ok" : "tune-error"}`;
+    state.qsoPending = false;
+    renderQsoAction();
+  }
 });
 
 document.getElementById("exclude-worked-qsos").addEventListener("change", async () => {
@@ -519,20 +529,22 @@ async function refreshQsoHistory() {
   } catch (err) { console.error("refreshQsoHistory selhalo", err); }
 }
 
-async function updateAutotune(modeOverride = {}) {
-  const payload = {
-    enabled: autotuneModeState.enabled,
-    hold: autotuneModeState.hold,
+function autotuneSettings() {
+  return {
     min_reliability: Number(document.getElementById("at-min-reliability").value),
     min_hold_seconds: Number(document.getElementById("at-min-hold").value),
     min_reliability_delta: Number(document.getElementById("at-min-delta").value),
-    ...modeOverride,
   };
-  const res = await fetch("/api/autotune", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
-  });
-  const status = await res.json();
-  renderRigStatus(status); renderDecision(status); renderAutotuneState(status);
+}
+
+async function updateAutotune(payload = autotuneSettings()) {
+  try {
+    const { ok } = await postTuning("/api/autotune", payload);
+    if (ok) return;
+  } catch (err) {
+    console.error("Změna nastavení ladění selhala", err);
+  }
+  renderTuneResult("Změna nastavení ladění selhala.", true);
 }
 
 document.getElementById("autotune-form").addEventListener("submit", async (ev) => {
@@ -540,9 +552,7 @@ document.getElementById("autotune-form").addEventListener("submit", async (ev) =
   await updateAutotune();
 });
 
-// Každé OK aktivuje zvolený režim a současně vypne druhý. Samostatný binder
-// umožňuje tentýž skutečný click-handler spustit i v regresním testu.
-StationAutotuneControls.bind({ document, clearCandidateSelection, updateAutotune });
+StationAutotuneControls.bind({ document, isHoldActive: () => autotuneModeState.hold, updateAutotune });
 for (const id of ["at-min-reliability", "at-min-hold", "at-min-delta"]) {
   document.getElementById(id).addEventListener("change", () => updateAutotune());
 }

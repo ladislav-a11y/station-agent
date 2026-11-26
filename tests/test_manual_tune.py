@@ -12,6 +12,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from station_agent.models import Candidate
 from station_agent.web import server as server_module
@@ -128,6 +130,39 @@ class ManualTuneAppStateTests(unittest.TestCase):
 
         self.assertTrue(self.app_state.autotune_engine.cfg.enabled)
         self.assertFalse(self.app_state.autotune_engine.cfg.hold)
+
+    def test_auto_cycle_waiting_for_manual_tune_observes_hold(self):
+        self.app_state.config.autotune.enabled = True
+        target = self.app_state.refresh_candidates()[-1]
+        rig = self.app_state.rig
+        set_mode = rig.set_mode
+        mode_started = threading.Event()
+        auto_started = threading.Event()
+        finish_mode = threading.Event()
+
+        def slow_set_mode(mode):
+            mode_started.set()
+            self.assertTrue(finish_mode.wait(2))
+            set_mode(mode)
+
+        def auto_cycle():
+            auto_started.set()
+            return self.app_state.run_autotune_cycle()
+
+        with patch.object(rig, "set_mode", side_effect=slow_set_mode), ThreadPoolExecutor(2) as pool:
+            manual = pool.submit(self.app_state.manual_tune, target.callsign, target.freq_hz, target.mode)
+            try:
+                self.assertTrue(mode_started.wait(2))
+                auto = pool.submit(auto_cycle)
+                self.assertTrue(auto_started.wait(2))
+            finally:
+                finish_mode.set()
+            self.assertEqual(manual.result(timeout=2).action, "TUNE")
+            self.assertEqual(auto.result(timeout=2).action, "NONE")
+
+        self.assertEqual(rig.set_frequency_calls, [target.freq_hz])
+        self.assertEqual(rig.set_mode_calls, [target.mode])
+        self.assertTrue(self.app_state.config.autotune.hold)
 
     def test_manual_tune_rejects_invalid_mode_frequency_combination_without_touching_rig(self):
         """Ochrana do hloubky (viz MODE_FREQUENCY_VALIDATION_RESEARCH.md bod 6):
@@ -307,6 +342,40 @@ class ManualTuneApiTests(unittest.TestCase):
         self.assertFalse(data["autotune"]["enabled"])
         self.assertTrue(data["autotune"]["hold"])
         self.assertIsNone(data["autotune"]["autotune_remaining_seconds"])
+
+    def test_manual_hold_survives_settings_updates_and_can_be_released_explicitly(self):
+        self._post_json("/api/autotune", {"enabled": True, "hold": False})
+        target = self._get("/api/candidates")[1]["candidates"][-1]
+        request = {key: target[key] for key in ("callsign", "freq_hz", "mode")}
+        code, data = self._post_json("/api/tune", request)
+        self.assertEqual(code, 200)
+        self.assertTrue(data["autotune"]["hold"])
+        self.assertTrue(self.app_state.db.load_autotune_preferences()["hold"])
+
+        _, data = self._post_json("/api/autotune", {"min_reliability": 0, "min_hold_seconds": 0})
+        self.assertTrue(data["autotune"]["hold"])
+        self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+        self.assertEqual(self.app_state.rig.get_frequency(), target["freq_hz"])
+
+        _, data = self._post_json("/api/autotune", {"hold": False})
+        self.assertFalse(data["autotune"]["hold"])
+        self.assertFalse(data["autotune"]["enabled"])
+
+    def test_rig_failure_leaves_hold_and_autotune_as_they_were(self):
+        target = self._get("/api/candidates")[1]["candidates"][0]
+        keys = ("callsign", "freq_hz", "mode")
+        for enabled, hold in ((True, False), (False, True)):
+            with self.subTest(hold=hold):
+                self._post_json("/api/autotune", {"enabled": enabled, "hold": hold})
+                previous = self.app_state.db.load_autotune_preferences()
+                with patch.object(self.app_state.rig, "set_mode", side_effect=OSError("offline")):
+                    code, data = self._post_json("/api/tune", {key: target[key] for key in keys})
+                self.assertEqual(code, 502)
+                self.assertEqual(data["error"], f"Naladění na {target['callsign']} selhalo.")
+                self.assertEqual(data["last_decision"]["action"], "ERROR")
+                self.assertEqual(data["autotune"]["hold"], hold)
+                self.assertEqual(data["autotune"]["enabled"], enabled)
+                self.assertEqual(self.app_state.db.load_autotune_preferences(), previous)
 
     def test_post_tune_response_reports_no_countdown_when_hold_active(self):
         """Související regrese: /api/tune po NALADIT nesmí reportovat ani

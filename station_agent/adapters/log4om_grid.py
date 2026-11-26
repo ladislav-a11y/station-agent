@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from station_agent.bandplan import infer_digital_mode
+from station_agent.bandplan import resolve_spot_mode
 from station_agent.models import Candidate
 from station_agent.modes import normalize_mode
 
@@ -70,20 +70,17 @@ def _parse_row(row: dict) -> Candidate | None:
     except (InvalidOperation, ValueError, OverflowError):
         return None
 
-    mode = field("Spot Mode")
+    spot_mode = field("Spot Mode").upper()
     emission = field("Emission Type").upper()
-    if mode:
-        mode = normalize_mode(mode)
-    elif emission == "DIGITAL":
-        mode = infer_digital_mode(freq_hz)
-    elif emission in ("PHONE", "CW"):
-        mode = normalize_mode(emission)
-    else:
-        mode = "UNKNOWN"
+    reported = spot_mode or emission
+    reported_mode = normalize_mode(reported) if reported else "UNKNOWN"
+    modulation = field("Modulation Type").upper()
+    sideband = next((value for value in (modulation, reported) if value in ("USB", "LSB")), None)
+    mode = resolve_spot_mode(freq_hz, reported_mode, sideband=sideband)
+    mode_corrected = bool(reported) and mode != reported_mode and (reported != "DIGITAL" or mode == "CW")
 
     reliability = _number(field("Reliability"))
     bearing = _number(field("SP"))
-    modulation = field("Modulation Type").upper()
     return Candidate(
         callsign=callsign,
         freq_hz=freq_hz,
@@ -93,10 +90,10 @@ def _parse_row(row: dict) -> Candidate | None:
         country=field("Country") or None,
         reliability_pct=reliability if reliability is not None and 0 <= reliability <= 100 else None,
         bearing_deg=bearing if bearing is not None and 0 <= bearing <= 360 else None,
-        ranking=_number(field("Ranking")),
         reporter=field("Reporter"),
         note=field("Note"),
-        sideband=modulation if mode == "SSB" and modulation in ("USB", "LSB") else None,
+        sideband=sideband if mode == "SSB" else None,
+        mode_corrected=mode_corrected,
     )
 
 

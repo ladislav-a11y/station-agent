@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -39,7 +40,7 @@ class GridParserTests(unittest.TestCase):
         self.assertEqual(first.country, "Uk Bases On Cyprus")
         self.assertEqual(first.reliability_pct, 100)
         self.assertEqual(first.bearing_deg, 129)
-        self.assertEqual(first.ranking, 108)
+        self.assertFalse(first.mode_corrected)
         self.assertEqual(first.reporter, "II1VVF")
         self.assertEqual(first.note, "QSX 21021.00 9+20")
         self.assertEqual(first.last_seen, SAMPLE_TIME)
@@ -48,7 +49,7 @@ class GridParserTests(unittest.TestCase):
     def test_newest_row_wins_even_with_lower_reliability_and_out_of_order_rows(self):
         base = self.rows[0]
         newer = dict(base, Time="1100Z", Frequency="21021,1", Reliability="0", Reporter="NEW")
-        other_mode = {**base, "Spot Mode": "FT8"}
+        other_mode = {**base, "Spot Mode": "FT8", "Frequency": "21074,0"}
         other_band = dict(base, Band="20m", Frequency="14031,3")
         for order in ((base, newer), (newer, base)):
             with self.subTest(order=order):
@@ -63,7 +64,7 @@ class GridParserTests(unittest.TestCase):
             ("LSB", "DIGITAL", "7105,7", "SSB"),
             ("USB", "CW", "14205,7", "SSB"),
             ("SSB", "CW", "14205,7", "SSB"),
-            ("FT4", "PHONE", "7074,0", "FT4"),
+            ("FT4", "PHONE", "7074,0", "FT8"),
             ("", "PHONE", "7105,7", "SSB"),
             ("", "CW", "7033,0", "CW"),
             ("", "DIGITAL", "7075,1", "FT8"),
@@ -75,6 +76,31 @@ class GridParserTests(unittest.TestCase):
                 (c,) = parse_grid(payload(row)).candidates
                 self.assertEqual(c.mode, expected)
                 self.assertEqual(c.freq_hz, int(frequency.replace(",", "")) * 100)
+
+    def test_frequency_correction_marks_conflicting_spot_and_emission_modes(self):
+        for mode, emission, frequency, expected, corrected in (
+            ("SSB", "PHONE", "14025,0", "CW", True),
+            ("RTTY", "DIGITAL", "7035,0", "CW", True),
+            ("", "PHONE", "7041,0", "OTHER_DIGITAL", True),
+            ("", "PHONE", "7069,0", "FT8", True),   # hranice ochrany −5 kHz
+            ("SSB", "PHONE", "7079,0", "FT8", True),  # hranice ochrany +5 kHz
+            ("SSB", "PHONE", "7080,1", "SSB", False),
+            ("SSB", "PHONE", "14080,0", "FT4", True),
+            ("CW", "CW", "14084,0", "FT2", True),
+            ("FT4", "DIGITAL", "1840,0", "FT4", False),  # společný dial FT8/FT4
+            ("", "DIGITAL", "14085,2", "FT2", False),
+            ("CW", "PHONE", "14200,0", "CW", False),  # smíšený segment
+        ):
+            with self.subTest(frequency=frequency, mode=mode, emission=emission):
+                row = {**self.rows[0], "Spot Mode": mode, "Emission Type": emission,
+                       "Modulation Type": "LSB" if frequency.startswith("70") else "USB",
+                       "Frequency": frequency}
+                (candidate,) = parse_grid(payload(row)).candidates
+                self.assertEqual(candidate.mode, expected)
+                self.assertEqual(candidate.mode_corrected, corrected)
+                self.assertEqual(candidate_to_dict(candidate)["mode_corrected"], corrected)
+                if expected != "SSB":
+                    self.assertIsNone(candidate.sideband)
 
     def test_blank_geodata_and_unknown_reliability_stay_unknown(self):
         for reliability in ("", "-1", "101", "NaN"):
@@ -179,6 +205,30 @@ class GridRuntimeTests(unittest.TestCase):
         self.source.fetch.return_value = self.grid
         self.assertTrue(self.state.refresh_candidates(now=SAMPLE_TIME))
         self.assertEqual(self.state.run_autotune_cycle(now=SAMPLE_TIME).action, "TUNE")
+
+    def test_corrected_mode_drives_filters_and_both_tuning_paths(self):
+        now = time.time()
+        stamp = datetime.fromtimestamp(now, timezone.utc)
+        row = {
+            "Date": stamp.strftime("%Y%m%d"), "Time": stamp.strftime("%H%MZ"),
+            "Callsign": "OK1ABC", "Frequency": "14084,0", "Band": "20m",
+            "Spot Mode": "USB", "Emission Type": "PHONE", "Reliability": "100",
+        }
+        self.source.fetch.return_value = parse_grid(payload(row))
+        self.state.config.autotune.enabled = True
+        self.state.config.modes = ["SSB"]
+        self.assertEqual(self.state.refresh_candidates(now), [])
+
+        self.state.config.modes = ["FT2"]
+        (candidate,) = self.state.apply_candidate_filters(now)
+        displayed = candidate_to_dict(candidate)
+        self.assertEqual(displayed["mode"], "FT2")
+        self.assertTrue(displayed["mode_corrected"])
+        self.assertEqual(self.state.run_autotune_cycle(now).candidate, candidate)
+        self.assertEqual(self.state.manual_tune("OK1ABC", 14_084_000, "SSB").action, "NONE")
+        self.assertEqual(self.state.manual_tune("OK1ABC", 14_084_000, "FT2").candidate, candidate)
+        self.assertEqual(self.rig.set_frequency_calls, [14_084_000, 14_084_000])
+        self.assertEqual(self.rig.set_mode_calls, ["FT2", "FT2"])
 
     def test_uses_sample_lsb_for_auto_and_usb_for_manual_selection(self):
         self.state.config.autotune.enabled = True

@@ -43,19 +43,11 @@
 <main class="dashboard">
 <section class="panel candidates-panel">
   <h2>Kandidáti</h2>
-  <p class="hint">Klikni na řádek pro výběr kandidáta.</p>
-  <div class="selection-bar">
-    <span id="tune-selected" class="tune-selected">Vybraný kandidát: žádný</span>
-    <div class="tune-controls">
-      <button type="button" id="tune-button" disabled>Naladit přijímač</button>
-      <button type="button" id="qso-button" class="secondary-button" disabled title="Neukládá QSO do Log4OM2">Zapsat do místní historie</button>
-      <span class="secondary-note">neukládá QSO do Log4OM2</span>
-    </div>
-  </div>
-  <div id="tune-result" class="tune-result"></div>
+  <div id="tune-result" class="tune-result" role="status"></div>
   <table id="candidates-table">
     <thead>
       <tr>
+        <th scope="col">Ladění</th>
         <th title="Volací značka stanice">Callsign</th>
         <th title="Země/DXCC entity (kontinent v závorce)">DXCC / země</th>
         <th title="Pracovní frekvence v MHz">Frekvence</th>
@@ -78,7 +70,7 @@
     <select id="filter-preset"><option value="">Vlastní</option></select>
   </div>
   <div id="filter-summary" class="filter-summary">Zobrazeno 0 z 0 kandidátů.</div>
-  <div class="filter-group" id="log4om-filter-group">
+  <div class="filter-group" id="log4om-filter-group" hidden>
     <span class="filter-label">Historie:</span>
     <label>
       <input type="checkbox" id="exclude-worked-qsos" />
@@ -131,7 +123,9 @@
 
 <section class="panel history-panel">
   <h2>Historie QSO</h2>
-  <p class="hint">Záznam vznikne pouze po explicitním stisku tlačítka; Log4OM2 tím není potvrzen ani uložen.</p>
+  <button type="button" id="qso-button" disabled title="Neukládá QSO do Log4OM2">Zapsat do místní historie</button>
+  <p class="hint" id="qso-target">Nalaď stanici z tabulky.</p>
+  <div id="qso-result" class="tune-result" role="status"></div>
   <div id="qso-history" class="event-list">Historie je prázdná.</div>
 </section>
 

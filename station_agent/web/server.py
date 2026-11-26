@@ -359,15 +359,21 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                         status=400,
                     )
                     return
-                try:
-                    app_state.manual_tune(callsign, int(freq_hz), mode)
-                except Exception as exc:  # rigctld/hardware chyba
-                    logger.exception("Ruční naladění (NALADIT) selhalo")
+                with app_state.lock:
+                    status_code = 200
+                    error = None
+                    try:
+                        decision = app_state.manual_tune(callsign, int(freq_hz), mode)
+                        if decision.action != "TUNE":
+                            error = f"Naladění selhalo: {decision.reason}"
+                    except Exception:
+                        logger.exception("Ruční naladění selhalo")
+                        status_code = 502
+                        error = app_state.last_decision.reason
                     body = _build_status(app_state)
-                    body["error"] = str(exc)
-                    self._send_json(body, status=502)
-                    return
-                self._send_json(_build_status(app_state))
+                    if error:
+                        body["error"] = error
+                self._send_json(body, status=status_code)
                 return
 
             if path == "/api/autotune":
@@ -393,11 +399,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                         cfg.min_reliability_delta = float(payload["min_reliability_delta"])
                     if "min_reliability" in payload:
                         cfg.min_reliability = int(payload["min_reliability"])
-                    # Uloží aktuální (po aplikaci payloadu) efektivní stav, ne
-                    # jen odeslaný payload -- GUI formulář (viz app.js
-                    # updateAutotune) posílá i nezměněná pole, ale API tuto
-                    # volbu podporuje i pro partial payload, takže perzistence
-                    # musí vždy odrážet skutečně platnou konfiguraci po startu.
+                    # Uloží efektivní konfiguraci i při částečné aktualizaci.
                     app_state.db.save_autotune_preferences(
                         cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
                         cfg.min_reliability,

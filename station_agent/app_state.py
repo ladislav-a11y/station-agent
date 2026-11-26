@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import logging
+import sqlite3
 import threading
 import time
 
@@ -169,8 +170,8 @@ class AppState:
         nenaladí na kandidáta, který mezitím zmizel ze seznamu (např. kvůli
         expiraci spotu nebo změně filtrů), i kdyby GUI poslalo zastaralý
         výběr. Volá stejnou ``apply_decision`` cestu jako AUTO TUNE, takže
-        prochází přes stejný jediný Hamlib/rigctld klient (viz AGENTS.md
-        pravidlo 1) a zapisuje se do stejné historie v DB.
+        prochází přes stejný Hamlib/rigctld klient. Úspěšné ladění zapne
+        HOLD a zapíše se do historie v DB.
         """
         with self.lock:
             candidate = next(
@@ -186,7 +187,7 @@ class AppState:
                     "NONE",
                     None,
                     f"kandidát {callsign} ({mode}, {freq_hz} Hz) není mezi aktuálně "
-                    "zobrazenými kandidáty -- vyber ho znovu ze seznamu a zkus to znovu",
+                    "zobrazenými kandidáty. Zkus naladit stanici z aktuální tabulky.",
                 )
                 self.last_decision = decision
                 return decision
@@ -198,22 +199,26 @@ class AppState:
                 f"({candidate.mode}, {candidate.freq_hz} Hz)",
             )
             try:
-                new_state = apply_decision(self.rig, decision, self.db)
+                new_state = apply_decision(self.rig, decision)
             except Exception as exc:
-                self.last_decision = TuneDecision(
-                    "ERROR", candidate, f"naladění na {candidate.callsign} selhalo: {exc}"
-                )
+                reason = f"Naladění na {candidate.callsign} selhalo."
+                if isinstance(exc, ValueError):
+                    reason += f" {exc}"
+                self.last_decision = TuneDecision("ERROR", candidate, reason)
                 raise
-            if new_state is not None:
-                self.current_rig_state = new_state
-                # BUG P5/P4: ruční NALADIT musí AUTO TUNE vypnout (jinak by ho
-                # mohl hned zase přeladit pryč) a HOLD zapnout (chrání čerstvě
-                # naladěnou stanici po min_hold_seconds -- viz odpočet
-                # v /api/status a AutoTuneEngine.cfg.hold). enabled/hold jsou
-                # vzájemně výlučné, viz web/server.py POST /api/autotune.
-                self.autotune_engine.cfg.enabled = False
-                self.autotune_engine.cfg.hold = True
+            self.current_rig_state = new_state
+            cfg = self.autotune_engine.cfg
+            cfg.enabled = False
+            cfg.hold = True
             self.last_decision = decision
+            try:
+                self.db.save_autotune_preferences(
+                    cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
+                    cfg.min_reliability,
+                )
+                self.db.log_autotune(candidate.callsign, candidate.freq_hz, candidate.mode, decision.reason)
+            except sqlite3.Error:
+                logger.exception("Ruční naladění proběhlo, zápis do databáze selhal")
             return decision
 
     def sync_rig_state_from_hardware(self) -> None:
