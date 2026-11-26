@@ -38,6 +38,62 @@ class AutoTuneSnapshotTests(unittest.TestCase):
         with patch("station_agent.web.server.time.time", return_value=self.now + elapsed):
             return _build_status(self.app)
 
+    def test_paused_reads_keep_last_list_until_spots_expire_and_resume_on_success(self):
+        self.app.config.spot_max_age_minutes = 1
+        newer = replace(self.other, last_seen=self.now + 30)
+        self.poll((self.current, newer), 30)
+        self.source.fetch.return_value = parse_grid('{"ok":false,"error":"log4om_in_use"}')
+        for elapsed, expected in ((60, [self.current, newer]), (61, [newer])):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(self.app.refresh_candidates(self.now + elapsed), expected)
+                self.assertEqual(self.app.visible_candidates(self.now + elapsed), expected)
+                status = self.status(elapsed)
+                self.assertEqual(status["sources"], [{"name": "log4om", "status": "paused", "last_error": None}])
+                decision = self.app.run_autotune_cycle(self.now + elapsed)
+                self.assertEqual(decision.action, "NONE")
+                self.assertEqual(decision.reason, "Pracuješ v Log4OM2 – čtení je pozastavené")
+                self.assertEqual(status["autotune_block_reason"], decision.reason)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.assertEqual(self.poll((newer,), 62).candidate, newer)
+
+    def test_entry_keeps_updating_rows_and_respects_last_tune_time_after_clear(self):
+        self.app.db.save_autotune_preferences(True, False, 120, 50, 0)
+        saved = self.app.db.load_autotune_preferences()
+        self.source.fetch.return_value = GridSnapshot((self.other,), status="ok", entry="OK3ABC/P")
+        self.assertEqual(self.app.refresh_candidates(self.now + 1), [self.other])
+        decision = self.app.run_autotune_cycle(self.now + 1)
+        self.assertEqual(decision.action, "NONE")
+        self.assertEqual(decision.reason, "v Log4OM2 máš rozepsané spojení s OK3ABC/P")
+        self.assertEqual(self.status(1)["autotune_block_reason"], decision.reason)
+        for elapsed in (2, 119):
+            self.assertIn("minimální doba držení", self.poll((self.other,), elapsed).reason)
+            self.assertEqual(self.app.current_rig_state.tuned_at, self.now)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.assertEqual(self.poll((self.other,), 120).candidate, self.other)
+        self.assertFalse(self.app.config.autotune.hold)
+        self.assertTrue(self.app.config.autotune.enabled)
+        self.assertEqual(self.app.db.load_autotune_preferences(), saved)
+
+    def test_manual_tune_works_during_both_operator_activity_states(self):
+        for snapshot in (
+            parse_grid('{"ok":false,"error":"log4om_in_use"}'),
+            GridSnapshot((self.other,), status="ok", entry="OK3ABC"),
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.app.config.autotune.enabled = False
+                self.app.config.autotune.hold = True
+                self.app.db.save_autotune_preferences(False, True, 120, 50, 0)
+                saved = self.app.db.load_autotune_preferences()
+                self.source.fetch.return_value = snapshot
+                self.app.refresh_candidates(self.now + 1)
+                self.assertEqual(self.app.run_autotune_cycle(self.now + 1).action, "NONE")
+                self.assertTrue(self.app.config.autotune.hold)
+                self.assertEqual(self.app.db.load_autotune_preferences(), saved)
+                with patch("station_agent.app_state.time.time", return_value=self.now + 1):
+                    manual = self.app.manual_tune(self.other.callsign, self.other.freq_hz, self.other.mode)
+                self.assertEqual(manual.candidate, self.other)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz, self.other.freq_hz, self.other.freq_hz])
+
     def test_shortened_reordered_snapshot_updates_exact_spot_then_clears_it_on_drop(self):
         updated = replace(self.current, reliability_pct=91, last_seen=self.now + 1)
         self.assertEqual(self.poll((self.other, updated), 1).action, "NONE")

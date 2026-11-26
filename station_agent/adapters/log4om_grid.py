@@ -19,6 +19,8 @@ from station_agent.modes import normalize_mode
 
 logger = logging.getLogger(__name__)
 
+READ_PAUSED = "Pracuješ v Log4OM2 – čtení je pozastavené"
+
 _ERRORS = {
     "log4om_not_running": "Log4OM2 neběží.",
     "log4om_window_not_found": "Okno Log4OM2 není dostupné.",
@@ -35,6 +37,7 @@ class GridSnapshot:
     error: str | None = None
     # Sloučený seznam může vynechat starší řádek na jiné frekvenci.
     observed_candidates: tuple[Candidate, ...] | None = None
+    entry: str = ""
 
 
 def helper_path() -> Path:
@@ -111,11 +114,15 @@ def parse_grid(payload: str) -> GridSnapshot:
         raise ValueError("Neplatná odpověď pomocného skriptu")
     if data.get("ok") is False:
         error = data.get("error")
+        if error == "log4om_in_use":
+            return GridSnapshot(status="paused")
         message = _ERRORS.get(error) if isinstance(error, str) else None
         return GridSnapshot(status="error", error=message or "Tabulku clusteru Log4OM2 nelze načíst.")
     if data.get("ok") is not True or not isinstance(data.get("rows"), list):
         raise ValueError("Odpověď pomocného skriptu neobsahuje řádky")
 
+    entry = data.get("entry")
+    entry = entry.strip() if isinstance(entry, str) else ""
     newest: dict[tuple[str, str, str], Candidate] = {}
     observed = []
     for row in data["rows"]:
@@ -128,8 +135,8 @@ def parse_grid(payload: str) -> GridSnapshot:
         if previous is None or candidate.last_seen > previous.last_seen:
             newest[key] = candidate
     if data["rows"] and not observed:
-        return GridSnapshot(status="error", error="Z tabulky clusteru Log4OM2 nelze přečíst žádný řádek.")
-    return GridSnapshot(tuple(newest.values()), status="ok", observed_candidates=tuple(observed))
+        return GridSnapshot(status="error", error="Z tabulky clusteru Log4OM2 nelze přečíst žádný řádek.", entry=entry)
+    return GridSnapshot(tuple(newest.values()), status="ok", observed_candidates=tuple(observed), entry=entry)
 
 
 class Log4OMGridSource:

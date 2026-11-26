@@ -109,6 +109,16 @@ async function run() {
   assert.equal(preset.value, "voice");
   assert.equal(byId("at-enabled-control").active, true);
 
+  const paused = refresh();
+  const pauseMessage = "Pracuješ v Log4OM2 – čtení je pozastavené";
+  take("/api/status").reply(200, {
+    ...initial, sources: [{ status: "paused", last_error: null }], autotune_block_reason: pauseMessage,
+  });
+  await paused;
+  assert.equal(byId("sources-summary").textContent, pauseMessage);
+  assert.equal(byId("sources-summary").className, "sources-worst-paused");
+  assert.equal(byId("at-hold-control").active, false);
+
   const delayed = refresh();
   const delayedBeforePost = take("/api/status");
   preset.value = "ft4";

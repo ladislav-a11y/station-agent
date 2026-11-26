@@ -71,7 +71,7 @@ def _build_status(app_state: AppState) -> dict:
         rig = rig_state_to_dict(app_state.current_rig_state)
         current_spot = app_state.current_cluster_candidate(now)
         if rig is not None and rig["callsign"] is not None:
-            if app_state.grid.status != "ok":
+            if app_state.grid.status not in ("ok", "paused"):
                 spot_status = "unavailable"
             elif current_spot is None:
                 spot_status = "missing"

@@ -333,7 +333,11 @@ function renderSourcesStatus(status) {
   const detail = document.getElementById("sources-status");
   const labels = { ok: "● V pořádku", pending: "◌ Načítám tabulku", error: "! Tabulka nedostupná" };
   summary.className = "sources-worst-" + source.status;
-  summary.textContent = source.last_error ? `! ${source.last_error}` : `Log4OM2 · ${labels[source.status]}`;
+  if (source.status === "paused") {
+    summary.textContent = status.autotune_block_reason;
+  } else {
+    summary.textContent = source.last_error ? `! ${source.last_error}` : `Log4OM2 · ${labels[source.status]}`;
+  }
   detail.textContent = "Log4OM2 · tabulka clusteru";
 }
 

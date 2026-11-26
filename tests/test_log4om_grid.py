@@ -46,6 +46,20 @@ class GridParserTests(unittest.TestCase):
         self.assertEqual(first.last_seen, SAMPLE_TIME)
         self.assertEqual(candidate_to_dict(first)["rotator_bearing_deg"], 129)
 
+    def test_operator_activity_pauses_reads_without_a_source_error(self):
+        grid = parse_grid('{"ok":false,"error":"log4om_in_use"}')
+        self.assertEqual(grid.status, "paused")
+        self.assertIsNone(grid.error)
+
+    def test_optional_entry_keeps_cluster_rows(self):
+        for entry in ("OK1ABC/P", "", None):
+            with self.subTest(entry=entry):
+                grid = parse_grid(json.dumps({"ok": True, "rows": self.rows, "entry": entry}))
+                self.assertEqual(grid.status, "ok")
+                self.assertEqual(grid.entry, entry or "")
+                self.assertEqual(grid.candidates, parse_grid(SAMPLE).candidates)
+        self.assertEqual(parse_grid(SAMPLE).entry, "")
+
     def test_newest_row_wins_even_with_lower_reliability_and_out_of_order_rows(self):
         base = self.rows[0]
         newer = dict(base, Time="1100Z", Frequency="21021,1", Reliability="0", Reporter="NEW")
