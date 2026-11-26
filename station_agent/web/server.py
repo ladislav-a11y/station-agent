@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import sqlite3
+import socket
 import sys
 import threading
 import time
@@ -482,6 +483,16 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     """Jako ``ThreadingHTTPServer``, ale benigní odpojení klienta (zavřená
     karta v prohlížeči apod.) nezaloguje jako dlouhý traceback -- viz
     ``_is_benign_disconnect`` a AGENTS.md/dod bod o WinError 10053."""
+
+    # Na Windows SO_REUSEADDR dovolí dvěma procesům poslouchat na stejném
+    # portu. Druhá instance by pak sama přelaďovala rádio a požadavky z GUI by
+    # chodily náhodně do jedné či druhé -- port se proto zabírá výlučně.
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]
