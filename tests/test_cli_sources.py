@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import socket
-import time
 import unittest
 import tempfile
 from pathlib import Path
 from unittest import mock
 
-from station_agent.adapters.dx_cluster import DXClusterAdapter, RECOMMENDED_PROVIDERS
-from station_agent.cli import build_app_state, build_sources, main
-from station_agent.config import config_from_dict, load_config
+from station_agent.cli import build_app_state, main
+from station_agent.config import config_from_dict
 from station_agent.db import Database
-from station_agent.models import Spot
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -52,7 +49,6 @@ class Log4OMBridgeStartupTests(unittest.TestCase):
             try:
                 return app_state.log4om_bridge
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
 
@@ -80,7 +76,6 @@ class Log4OMLookupStartupTests(unittest.TestCase):
             try:
                 return app_state.log4om_checker
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
 
@@ -90,23 +85,6 @@ class Log4OMLookupStartupTests(unittest.TestCase):
     def test_lookup_uses_explicit_path_when_enabled(self):
         checker = self._build({"enabled": True, "path": r"\\server\share\log.sqlite"})
         self.assertEqual(checker.database_path, r"\\server\share\log.sqlite")
-
-
-class OptionalStationIdentityTests(unittest.TestCase):
-    def test_missing_identity_does_not_remove_mock_or_pskreporter_sources(self):
-        config = config_from_dict(
-            {"sources": {"mock": {"enabled": True}, "pskreporter": {"enabled": True}}}
-        )
-        sources = build_sources(config)
-        self.assertEqual([source.name for source in sources], ["mock", "pskreporter"])
-
-    def test_missing_station_callsign_is_not_replaced_for_login_source(self):
-        config = config_from_dict(
-            {"sources": {"mock": {"enabled": False}, "dx_cluster": {"enabled": True}}}
-        )
-        sources = build_sources(config)
-        self.assertEqual(len(sources), 1)
-        self.assertIsNone(sources[0].callsign)
 
 
 class LiveRigStartupTests(unittest.TestCase):
@@ -131,7 +109,6 @@ class LiveRigStartupTests(unittest.TestCase):
             try:
                 self.assertIsNone(app_state.current_rig_state)
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
 
@@ -187,34 +164,6 @@ class MissingConfigStartupTests(unittest.TestCase):
         self.assertIn(config_path, log_output)
         self.assertIn("neplatn", log_output)
 
-    def test_main_exits_cleanly_when_enabled_source_has_invalid_port(self):
-        """Regrese: config.yaml sam o sobe validni (projde load_config), ale
-        sources.dx_cluster.port neni cislo. int() prevod se deje az v
-        cli.build_sources() -- volane z build_app_state(), ktere puvodne
-        bezelo MIMO try/except v main(). main() tak spadl na nezachycenem
-        ValueError misto citelne hlasky, presto ze load_config() vubec
-        nespadl (viz DIAGNOSIS_P5.md)."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config_path = str(Path(temp_dir) / "config.yaml")
-            database_path = str(Path(temp_dir) / "station.sqlite3")
-            Path(config_path).write_text(
-                "database:\n"
-                f"  path: {database_path}\n"
-                "sources:\n"
-                "  dx_cluster:\n"
-                "    enabled: true\n"
-                "    host: example.net\n"
-                "    port: not_a_number\n"
-                "propagation:\n"
-                "  enabled: false\n",
-                encoding="utf-8",
-            )
-            with self.assertLogs("station_agent.cli", level="ERROR") as logs:
-                exit_code = main(["--config", config_path])
-        self.assertEqual(exit_code, 1)
-        log_output = "\n".join(logs.output)
-        self.assertIn(config_path, log_output)
-        self.assertIn("neplatn", log_output)
 
     def test_main_exits_cleanly_when_database_parent_dir_is_missing(self):
         """Regrese: config.yaml sam o sobe validni, ale database.path miri do
@@ -304,40 +253,6 @@ class MissingConfigStartupTests(unittest.TestCase):
         self.assertIn(config_path, log_output)
         self.assertIn("neplatn", log_output)
 
-    def test_main_exits_cleanly_when_initial_candidate_refresh_fails(self):
-        """Regrese: `app_state.refresh_candidates()` (počáteční synchronní
-        naplnění kandidátů, volané před spuštěním web serveru -- viz
-        aggregator.poll_once/DB purge/build_candidates/scoring) běželo
-        původně MIMO jakýkoli try/except v main(). Selhání kdekoli v tomto
-        řetězci by spadlo na nezachyceném tracebacku přesto, že
-        load_config() i build_app_state() proběhly v pořádku -- stejná
-        třída "Station Agent nejde spustit" jako ostatní opravy v
-        DIAGNOSIS_P5.md. Reálný scoring/DB řetězec s platnou konfigurací
-        neselhává, proto se selhání vynucuje mockem -- jde o strukturální
-        pojistku pro neočekávané výjimky v tomto kroku startu, ne o
-        konkrétní dnes existující vstup, který by ho spustil."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            config_path = str(Path(temp_dir) / "config.yaml")
-            database_path = str(Path(temp_dir) / "station.sqlite3")
-            Path(config_path).write_text(
-                "database:\n"
-                f"  path: {database_path}\n"
-                "sources:\n"
-                "  mock:\n"
-                "    enabled: false\n"
-                "propagation:\n"
-                "  enabled: false\n",
-                encoding="utf-8",
-            )
-            with mock.patch(
-                "station_agent.cli.AppState.refresh_candidates",
-                side_effect=RuntimeError("boom"),
-            ):
-                with self.assertLogs("station_agent.cli", level="ERROR") as logs:
-                    exit_code = main(["--config", config_path])
-        self.assertEqual(exit_code, 1)
-        log_output = "\n".join(logs.output)
-        self.assertIn("boom", log_output)
 
     def test_main_exits_cleanly_when_web_port_is_already_in_use(self):
         """Regrese: web.port je v platnem rozsahu 0-65535 (WebConfig
@@ -415,21 +330,8 @@ class MissingConfigStartupTests(unittest.TestCase):
 
 
 class StartupDatabaseCleanupTests(unittest.TestCase):
-    def test_normal_startup_clears_database_before_first_candidate_load(self):
-        """Vyčištění databáze (Database.clear_all_data) se musí zapojit i do
-        běžného startu (bez --clear-database), ne jen do samostatné údržbové
-        volby --clear-database, která agenta vůbec nespouští. Musí proběhnout
-        před prvním načtením dat (refresh_candidates), aby nová relace nikdy
-        nezačínala nad daty z předchozího běhu. create_server je zmockovaný
-        na OSError jen proto, aby test neblokoval na server.serve_forever()
-        -- vyčištění i refresh_candidates už v tu chvíli proběhly reálně.
-
-        Zasetá data pokrývají všechny tabulky z Database.DATA_TABLES (staré
-        spoty, AUTO TUNE log, band-opening historii, QSO historii i worked-
-        DXCC cache), aby test odpovídal DoD požadavku "nezůstanou staré...
-        ani jiné aplikační záznamy". Zároveň ověřuje, že config.yaml zůstane
-        po startu bajtově beze změny -- čištění smí mazat jen řádky v DB,
-        nikdy konfiguraci ani zdrojový kód."""
+    def test_normal_startup_clears_database_before_binding_server(self):
+        """Ověří úklid místní databáze před spuštěním serveru."""
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = str(Path(temp_dir) / "config.yaml")
             database_path = str(Path(temp_dir) / "station.sqlite3")
@@ -444,18 +346,7 @@ class StartupDatabaseCleanupTests(unittest.TestCase):
             )
             Path(config_path).write_text(config_text, encoding="utf-8")
             with Database(database_path) as db:
-                db.insert_spot(
-                    Spot(
-                        callsign="OK1ABC",
-                        freq_hz=14_195_000,
-                        mode="SSB",
-                        timestamp=time.time(),
-                        source="mock",
-                    )
-                )
-                db.mark_worked("Czech Republic")
-                db.log_autotune("OK1ABC", 14_195_000, "SSB", 82, "test reason")
-                db.log_band_opening("20m", 6)
+                db.log_autotune("OK1ABC", 14_195_000, "SSB", "test reason")
                 db.log_qso("OK1ABC", 14_195_000, "SSB", "20m")
                 db.save_filter_preferences(["20m"], ["SSB"])
                 db.save_autotune_preferences(True, False, 30.0, 5.0, 50)
@@ -469,10 +360,7 @@ class StartupDatabaseCleanupTests(unittest.TestCase):
 
             self.assertEqual(exit_code, 1)
             with Database(database_path) as db:
-                self.assertEqual(db.recent_spots(max_age_seconds=86400), [])
-                self.assertEqual(db.worked_entities(), set())
                 self.assertEqual(db.autotune_history(), [])
-                self.assertEqual(db.recent_band_openings(), [])
                 self.assertEqual(db.recent_qsos(), [])
                 self.assertIsNone(db.load_filter_preferences())
                 self.assertIsNone(db.load_autotune_preferences())
@@ -531,8 +419,7 @@ class ClearDatabaseCliTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with Database(database_path) as db:
-                db.mark_worked("Czech Republic")
-                db.log_autotune("OK1ABC", 14_195_000, "SSB", 82, "test reason")
+                db.log_autotune("OK1ABC", 14_195_000, "SSB", "test reason")
 
             with self.assertLogs("station_agent.cli", level="INFO") as logs:
                 exit_code = main(["--config", config_path, "--clear-database"])
@@ -543,7 +430,6 @@ class ClearDatabaseCliTests(unittest.TestCase):
             self.assertIn("vyčištěna", log_output)
 
             with Database(database_path) as db:
-                self.assertEqual(db.worked_entities(), set())
                 self.assertEqual(db.autotune_history(), [])
 
     def test_clear_database_flag_reports_error_when_database_file_is_invalid(self):
@@ -589,7 +475,6 @@ class FilterPreferenceStartupTests(unittest.TestCase):
                 self.assertEqual(app_state.config.bands, ["20m", "15m"])
                 self.assertEqual(app_state.config.modes, ["SSB", "FT8"])
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
 
@@ -617,11 +502,10 @@ class AutotunePreferenceStartupTests(unittest.TestCase):
                 self.assertTrue(app_state.config.autotune.enabled)
                 self.assertFalse(app_state.config.autotune.hold)
                 self.assertEqual(app_state.config.autotune.min_hold_seconds, 45.0)
-                self.assertEqual(app_state.config.autotune.min_score_delta, 12.0)
-                self.assertEqual(app_state.config.scoring.min_score, 55)
-                self.assertEqual(app_state.autotune_engine.min_score, 55)
+                self.assertEqual(app_state.config.autotune.min_reliability_delta, 12.0)
+                self.assertEqual(app_state.config.autotune.min_reliability, 55)
+                self.assertEqual(app_state.autotune_engine.cfg.min_reliability, 55)
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
 
@@ -649,7 +533,6 @@ class ExcludeWorkedQsosPreferenceStartupTests(unittest.TestCase):
                 self.assertIsNotNone(app_state.log4om_checker)
                 self.assertTrue(app_state.log4om_filter_enabled)
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
 
@@ -673,133 +556,8 @@ class ExcludeWorkedQsosPreferenceStartupTests(unittest.TestCase):
                 self.assertIsNone(app_state.log4om_checker)
                 self.assertFalse(app_state.log4om_filter_enabled)
             finally:
-                app_state.aggregator.close()
                 app_state.db.close()
                 app_state.rig.close()
-
-
-class MultipleDXClusterProviderTests(unittest.TestCase):
-    def test_recommended_providers_keep_their_configured_identity(self):
-        """Regrese pro doporučené uzly z distribuovaného example configu.
-
-        Nestačí ověřit jen syntetická jména: příklad pro uživatele musí
-        skutečně obsahovat více různých endpointů a při jejich zapnutí se
-        jejich konfigurační jména musí beze změny propsat do adaptérů.
-        """
-        config = load_config(REPO_ROOT / "config.example.yaml")
-        config.sources["mock"].enabled = False
-        for provider_name in RECOMMENDED_PROVIDERS:
-            config.sources[provider_name].enabled = True
-
-        providers = build_sources(config)
-
-        self.assertEqual(
-            [(provider.name, provider.host, provider.port) for provider in providers],
-            [(name, host, port) for name, (host, port) in RECOMMENDED_PROVIDERS.items()],
-        )
-        self.assertGreaterEqual(len(providers), 4)
-        self.assertEqual(len({provider.name for provider in providers}), len(providers))
-        self.assertEqual(len({(provider.host, provider.port) for provider in providers}), len(providers))
-
-    def test_builds_all_enabled_named_cluster_providers(self):
-        config = config_from_dict(
-            {
-                "station": {"callsign": "OK1ABC"},
-                "sources": {
-                    "mock": {"enabled": False},
-                    "dx_cluster": {
-                        "enabled": True,
-                        "host": "primary.example",
-                        "port": 7300,
-                    },
-                    "dx_cluster_local": {
-                        "enabled": True,
-                        "host": "local.example",
-                        "port": 23,
-                        "callsign": "OK1XYZ",
-                    },
-                    "dx_cluster_backup": {
-                        "enabled": False,
-                        "host": "backup.example",
-                    },
-                },
-            }
-        )
-
-        sources = build_sources(config)
-
-        self.assertEqual([source.name for source in sources], ["dx_cluster", "dx_cluster_local"])
-        self.assertTrue(all(isinstance(source, DXClusterAdapter) for source in sources))
-        self.assertEqual(sources[0].callsign, "OK1ABC")
-        self.assertEqual(sources[1].callsign, "OK1XYZ")
-
-    def test_recommended_provider_names_select_catalog_endpoints_by_default(self):
-        config = config_from_dict(
-            {
-                "station": {"callsign": "OK1ABC"},
-                "sources": {
-                    "mock": {"enabled": False},
-                    **{name: {"enabled": True} for name in RECOMMENDED_PROVIDERS},
-                },
-            }
-        )
-
-        providers = build_sources(config)
-
-        self.assertEqual(
-            [(provider.name, provider.host, provider.port) for provider in providers],
-            [(name, host, port) for name, (host, port) in RECOMMENDED_PROVIDERS.items()],
-        )
-
-    def test_number_of_named_providers_is_not_hard_coded(self):
-        named_sources = {
-            f"dx_cluster_provider_{number}": {
-                "enabled": True,
-                "host": f"provider-{number}.example",
-            }
-            for number in range(5)
-        }
-        config = config_from_dict(
-            {
-                "station": {"callsign": "OK1ABC"},
-                "sources": {"mock": {"enabled": False}, **named_sources},
-            }
-        )
-
-        sources = build_sources(config)
-
-        self.assertEqual(len(sources), 5)
-        self.assertEqual({source.name for source in sources}, set(named_sources))
-
-    def test_reconnect_stability_threshold_is_applied_per_source(self):
-        config = config_from_dict(
-            {
-                "station": {"callsign": "OK1ABC"},
-                "sources": {
-                    "mock": {"enabled": False},
-                    "dx_cluster": {
-                        "enabled": True,
-                        "reconnect_stable_seconds": 12.5,
-                    },
-                    "dx_cluster_local": {
-                        "enabled": True,
-                        "host": "local.example",
-                        "reconnect_stable_seconds": 45,
-                    },
-                    "rbn": {
-                        "enabled": True,
-                        "reconnect_stable_seconds": 90,
-                    },
-                },
-            }
-        )
-
-        sources = build_sources(config)
-
-        self.assertEqual(
-            [source.reconnect_stable_seconds for source in sources],
-            [12.5, 45.0, 90.0],
-        )
 
 
 if __name__ == "__main__":

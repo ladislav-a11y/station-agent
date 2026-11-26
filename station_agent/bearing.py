@@ -1,16 +1,8 @@
-"""Maidenhead locator <-> lat/lon a great-circle bearing/vzdálenost.
-
-Používá se výhradně pro VÝPOČET a ZOBRAZENÍ směru k DX stanici. Projekt
-záměrně neobsahuje žádný modul pro ovládání anténního rotátoru -- viz
-ARCHITECTURE.md.
-"""
+"""Přepočet směru pro zobrazení a podpora starší konfigurace QTH."""
 
 from __future__ import annotations
 
 import math
-
-EARTH_RADIUS_KM = 6371.0088
-
 
 def validate_latlon(
     latitude: float, longitude: float, *, label: str = "Souřadnice"
@@ -103,24 +95,6 @@ def maidenhead_to_latlon(locator: str) -> tuple[float, float]:
     return validate_latlon(lat, lon, label=f"Maidenhead locator {locator!r}")
 
 
-def haversine_distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
-    return 2 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
-
-
-def initial_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Počáteční (great-circle) azimut z bodu 1 na bod 2, 0-360 stupňů."""
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dlambda = math.radians(lon2 - lon1)
-    x = math.sin(dlambda) * math.cos(phi2)
-    y = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
-    bearing = math.degrees(math.atan2(x, y))
-    return (bearing + 360.0) % 360.0
-
-
 def rotator_bearing_deg(bearing: float) -> float:
     """Převede skutečný azimut 0-360° na stupnici rotátoru 90-270°.
 
@@ -134,16 +108,3 @@ def rotator_bearing_deg(bearing: float) -> float:
     elif value > 270.0:
         value -= 180.0
     return value
-
-
-def bearing_and_distance(
-    qth_lat: float, qth_lon: float, target_lat: float, target_lon: float
-) -> tuple[float, float]:
-    """Vrátí (bearing_deg, distance_km) z QTH na cíl."""
-    qth_lat, qth_lon = validate_latlon(qth_lat, qth_lon, label="Souřadnice QTH")
-    target_lat, target_lon = validate_latlon(
-        target_lat, target_lon, label="Souřadnice stanice"
-    )
-    bearing = initial_bearing_deg(qth_lat, qth_lon, target_lat, target_lon)
-    distance = haversine_distance_km(qth_lat, qth_lon, target_lat, target_lon)
-    return bearing, distance

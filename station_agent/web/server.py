@@ -84,9 +84,9 @@ def _build_status(app_state: AppState) -> dict:
                 "hold_remaining_seconds": None,
                 "autotune_remaining_seconds": _autotune_remaining_seconds(app_state),
                 "min_hold_seconds": cfg.autotune.min_hold_seconds,
-                "min_score_delta": cfg.autotune.min_score_delta,
+                "min_reliability": cfg.autotune.min_reliability,
+                "min_reliability_delta": cfg.autotune.min_reliability_delta,
             },
-            "min_score": cfg.scoring.min_score,
             "bands": cfg.bands,
             "modes": cfg.modes,
             "rig_mode": cfg.rig.mode,
@@ -99,9 +99,6 @@ def _build_status(app_state: AppState) -> dict:
                 "solar_wind_speed_km_s": propagation.solar_wind_speed_km_s if propagation else None,
                 "observed_at": propagation.observed_at if propagation else None,
                 "source": propagation.source if propagation else None,
-                "qth_locator": propagation.qth_locator if propagation else None,
-                "band_quality": propagation.band_quality if propagation else {},
-                "explanation": propagation.explanation if propagation else None,
             },
             "log4om_verification": {
                 "configured": app_state.log4om_checker is not None,
@@ -116,7 +113,11 @@ def _build_status(app_state: AppState) -> dict:
                 "autotune_blocked": False,
             },
             "last_decision": decision_to_dict(app_state.last_decision),
-            "sources": app_state.aggregator.source_status(),
+            "sources": [{
+                "name": app_state.source.name,
+                "status": app_state.grid.status,
+                "last_error": app_state.grid.error,
+            }],
             "presets": [
                 {"key": key, "label": preset.label, "bands": preset.bands, "modes": preset.modes}
                 for key, preset in cfg.presets.items()
@@ -130,7 +131,7 @@ def _perform_shutdown(
     """Bezpečné ukončení vyžádané tlačítkem "Ukončit" v GUI.
 
     Pořadí je závazné (viz DoD): nejdřív zastavit polling a webový server,
-    pak uzavřít spojení (agregátor živých zdrojů, rig) a teprve pak vyčistit
+    pak uzavřít spojení s přijímačem a teprve pak vyčistit
     obsah databáze -- v tomto pořadí nemůže žádný souběžný poll ani HTTP
     request zapsat do DB uprostřed čištění. Běží v samostatném vlákně (viz
     volání níže v do_POST), aby handler mohl klientovi nejdřív odeslat
@@ -148,10 +149,6 @@ def _perform_shutdown(
     except Exception:
         logger.exception("Zastavení web serveru při ukončení selhalo")
     with app_state.lock:
-        try:
-            app_state.aggregator.close()
-        except Exception:
-            logger.exception("Uzavření zdrojů při ukončení selhalo")
         try:
             app_state.rig.close()
         except Exception:
@@ -220,10 +217,10 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
             path = urlparse(self.path).path
             if path == "/":
                 self._send_static("index.html")
-            elif path in ("/app.js", "/autotune_controls.js", "/selected_score.js", "/style.css"):
+            elif path in ("/app.js", "/autotune_controls.js", "/style.css"):
                 self._send_static(path.lstrip("/"))
             elif path == "/api/candidates":
-                candidates = app_state.refresh_candidates()
+                candidates = app_state.visible_candidates()
                 self._send_json(
                     {"candidates": [candidate_to_dict(c) for c in candidates]}
                 )
@@ -240,27 +237,9 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                                 "callsign": row["callsign"],
                                 "freq_hz": row["freq_hz"],
                                 "mode": row["mode"],
-                                "score": row["score"],
                                 "reason": row["reason"],
                             }
                             for row in rows
-                        ]
-                    }
-                )
-            elif path == "/api/notifications":
-                with app_state.lock:
-                    events = list(app_state.band_opening_tracker.events)
-                self._send_json(
-                    {
-                        "band_openings": [
-                            {
-                                "ts": event.ts, "band": event.band,
-                                "station_count": event.station_count,
-                                "station_count_change": event.station_count_change,
-                                "threshold": event.threshold,
-                                "reason": event.reason,
-                            }
-                            for event in reversed(events)
                         ]
                     }
                 )
@@ -292,12 +271,16 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                 # Odpověď se posílá hned, ať klient dostane potvrzení dřív,
                 # než se server sám zastaví -- viz _perform_shutdown výše.
                 self._send_json({"ok": True, "message": "Station Agent se ukončuje"})
-                threading.Thread(
-                    target=_perform_shutdown,
-                    args=(app_state, polling_loop, self.server),
-                    name="station-agent-shutdown",
-                    daemon=True,
-                ).start()
+                with app_state.lock:
+                    if getattr(self.server, "shutdown_thread", None) is None:
+                        thread = threading.Thread(
+                            target=_perform_shutdown,
+                            args=(app_state, polling_loop, self.server),
+                            name="station-agent-shutdown",
+                            daemon=True,
+                        )
+                        self.server.shutdown_thread = thread
+                        thread.start()
                 return
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(length) if length else b"{}"
@@ -316,7 +299,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                 valid = (
                     isinstance(callsign, str) and bool(callsign.strip())
                     and isinstance(freq_hz, (int, float)) and not isinstance(freq_hz, bool)
-                    and math.isfinite(freq_hz) and freq_hz > 0
+                    and math.isfinite(freq_hz) and math.isfinite(freq_hz) and freq_hz > 0
                     and isinstance(mode, str) and mode in SUPPORTED_MODES
                     and isinstance(band, str) and band in SUPPORTED_BANDS
                     and isinstance(note, str) and len(note) <= 500
@@ -326,7 +309,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                     return
                 with app_state.lock:
                     candidate = next(
-                        (c for c in app_state.latest_candidates
+                        (c for c in app_state.visible_candidates()
                          if c.callsign == callsign.strip().upper()
                          and c.freq_hz == int(freq_hz) and c.mode == mode and c.band == band),
                         None,
@@ -366,7 +349,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                     and callsign.strip() != ""
                     and isinstance(freq_hz, (int, float))
                     and not isinstance(freq_hz, bool)
-                    and freq_hz > 0
+                    and math.isfinite(freq_hz) and freq_hz > 0
                     and isinstance(mode, str)
                     and mode.strip() != ""
                 )
@@ -406,19 +389,18 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                             cfg.enabled = False
                     if "min_hold_seconds" in payload:
                         cfg.min_hold_seconds = float(payload["min_hold_seconds"])
-                    if "min_score_delta" in payload:
-                        cfg.min_score_delta = float(payload["min_score_delta"])
-                    if "min_score" in payload:
-                        app_state.autotune_engine.min_score = int(payload["min_score"])
-                        app_state.config.scoring.min_score = int(payload["min_score"])
+                    if "min_reliability_delta" in payload:
+                        cfg.min_reliability_delta = float(payload["min_reliability_delta"])
+                    if "min_reliability" in payload:
+                        cfg.min_reliability = int(payload["min_reliability"])
                     # Uloží aktuální (po aplikaci payloadu) efektivní stav, ne
                     # jen odeslaný payload -- GUI formulář (viz app.js
                     # updateAutotune) posílá i nezměněná pole, ale API tuto
                     # volbu podporuje i pro partial payload, takže perzistence
                     # musí vždy odrážet skutečně platnou konfiguraci po startu.
                     app_state.db.save_autotune_preferences(
-                        cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_score_delta,
-                        app_state.autotune_engine.min_score,
+                        cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
+                        cfg.min_reliability,
                     )
             else:  # /api/filters -- GUI checkboxy pro povolené módy/pásma
                 with app_state.lock:
@@ -442,6 +424,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                     app_state.db.save_filter_preferences(
                         app_state.config.bands, app_state.config.modes
                     )
+                    app_state.apply_candidate_filters()
 
             self._send_json(_build_status(app_state))
 

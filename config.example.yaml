@@ -7,17 +7,6 @@
 # (rig.mode: mock, web.host: 127.0.0.1) NEMĚŇ, pokud přesně nevíš, co děláš
 # -- viz AGENTS.md.
 
-station:
-  # Všechny údaje stanice jsou volitelné. Bez callsignu se nevytváří
-  # zástupná identita; zdroje vyžadující login mohou mít vlastní callsign.
-  callsign: null
-  # QTH lze zadat buď jako Maidenhead locator, nebo přímo lat/lon (stupně).
-  # Pokud je locator vyplněný, má přednost.
-  # Bez lokátoru i souřadnic zůstanou bearing a vzdálenost nevyplněné.
-  qth_locator: null
-  latitude: null
-  longitude: null
-
 rig:
   # mock = žádné reálné spojení s rádiem (výchozí, bezpečné pro testy/vývoj)
   # live = reálné TCP spojení na rigctld -- explicitní volba uživatele
@@ -52,31 +41,11 @@ modes:
   - "PSK63"
   - "OTHER_DIGITAL"
 
-scoring:
-  # Minimální Reliability kandidáta pro AUTO TUNE v procentech.
-  min_score: 60
-  # Spoty starší než tento počet minut se do scoringu nezapočítávají.
-  spot_max_age_minutes: 15
-  # Váhy jednotlivých faktorů skóre (musí dát dohromady 100).
-  weights:
-    freshness: 15
-    sources: 15
-    needed_dxcc: 25
-    signal: 10
-    # Kolik nezávislých spotterů/skimmerů stanici potvrdilo. Nízká váha
-    # záměrně -- propagation musí zůstat dominantním faktorem, spotteři
-    # nemají vysoký počet spotterů kompenzovat chybějící podmínky slyšitelnosti.
-    reliability: 3
-    # Hodinový výhled pro pásmo z aktuálního NOAA Kp/SFI, QTH lokátoru a
-    # lokálního slunečního času; při nedostupnosti fallback na aktivitu spotů.
-    # Body sources a reliability jsou navíc násobeny tímto podílem otevření
-    # pásma ("hearability gate") -- na zavřeném pásmu spotteři body nepřidají
-    # bez ohledu na váhy. Váha 0 gate vypne.
-    propagation: 22
-    # Vzdálenost od nakonfigurovaného QTH (dál = víc "DX").
-    path_dx: 10
+# Stáří spotů v UTC. Zdrojem je vždy tabulka clusteru běžícího Log4OM2.
+spot_max_age_minutes: 15
 
 autotune:
+  min_reliability: 60
   enabled: false
   # HOLD: když je true, AUTO TUNE nikdy nepřeladí (ruční pauza operátora).
   hold: false
@@ -84,63 +53,11 @@ autotune:
   # než se vůbec zvažuje přeladění.
   min_hold_seconds: 120
   # Minimální zlepšení Reliability proti aktuální stanici v procentních bodech.
-  min_score_delta: 8
+  min_reliability_delta: 8
 
-sources:
-  mock:
-    enabled: true
-  dx_cluster:
-    # Živě funkční adaptér (telnet: TCP spojení, login callsignem, čtení a
-    # parsování řádků) -- viz README "Stav externích zdrojů". GUI během
-    # startovní grace period hlásí "pending"; potom "ok"/"error" podle
-    # aktuálního stavu přihlášeného spojení.
-    # Je defaultně vypnutý, aby example config bez výslovné volby uživatele
-    # a jeho skutečného callsignu nevytvářel externí síťová spojení. Vyber si
-    # geograficky bližší veřejný cluster, pokud chceš nižší latenci spotů.
-    enabled: false
-    host: "dxc.w3lpl.net"
-    port: 7373
-    # První 3 minuty je stav "pending", aby měl telnet zdroj čas na rozběh.
-    # startup_grace_seconds: 180
-    # reconnect_stable_seconds: 30  # kratší relace neresetují rostoucí backoff
-    # Volitelně jiný callsign pro přihlášení než station.callsign výše.
-    # callsign: "OK1EXAMPLE"
-  rbn:
-    # Živě funkční adaptér (telnet.reversebeacon.net) -- stejný princip
-    # jako dx_cluster výše, viz README "Stav externích zdrojů".
-    enabled: false
-    host: "telnet.reversebeacon.net"
-    port: 7000
-    # startup_grace_seconds: 180
-    # reconnect_stable_seconds: 30
-  pskreporter:
-    # Živě funkční adaptér (HTTP GET + XML) -- viz README "Stav externích
-    # zdrojů". I tak je defaultně vypnutý: live zdroje vyžadují explicitní
-    # volbu uživatele (viz AGENTS.md pravidlo 4).
-    enabled: false
-    query_url: "https://retrieve.pskreporter.info/query"
-    # Volitelné další query parametry (např. senderCallsign, flowStartSeconds)
-    # -- viz https://www.pskreporter.info/pskdev.html
-    # timeout_s: 15
-
-  # Ověřené veřejné alternativy s běžnými DX spoty včetně SSB. Jsou vypnuté
-  # ze stejného důvodu jako primární uzel: uživatel musí zvolit callsign a
-  # endpointy výslovně zapnout. Další uzly
-  # pojmenuj prefixem "dx_cluster_". Počet není omezený a každý uzel má
-  # vlastní spojení, frontu i stav; jméno se zachová jako identita zdroje.
-  # Zdroje endpointů jsou uvedené v README.
-  dx_cluster_hamserve:
-    enabled: false
-    host: "dxc.hamserve.uk"
-    port: 7300
-  dx_cluster_ea7jxh:
-    enabled: false
-    host: "dx.ea7jxh.eu"
-    port: 7300
-  dx_cluster_m0mhx:
-    enabled: false
-    host: "dxc.m0mhx.uk"
-    port: 7300
+station:
+  # Volací značka operátora pro volitelný prefill.
+  callsign: null
 
 log4om:
   # Log4OM2 integrace pouze PŘEDVYPLŇUJE řádek v deníku, nikdy neukládá QSO
@@ -169,40 +86,10 @@ web:
 database:
   path: "station_agent.sqlite3"
 
-polling:
-  # Minimální doba (s) mezi dvěma reálnými dotazy na TENTÝŽ živý zdroj
-  # (např. PSKReporter). Je záměrně oddělená od frekvence obnovování GUI
-  # (to se obnovuje z DB každých pár sekund bez ohledu na tuto hodnotu) --
-  # nesnižuj pod 60, jinak riskuješ HTTP 429 Too Many Requests. PSKReporter
-  # si navíc vynucuje vlastní ještě přísnější minimum (300 s, viz
-  # PSKReporterAdapter.min_poll_interval_seconds) -- tuto hodnotu níž
-  # nezvedneš.
-  source_interval_seconds: 60
-  # Horní strop pro exponenciální backoff po opakovaných HTTP 429 odpovědích.
-  source_backoff_max_seconds: 1800
-
 propagation:
-  # Nejvýše jednou za hodinu načte aktuální Kp a SFI z NOAA SWPC a připraví
-  # transparentní výhled pro jednotlivá pásma vzhledem ke station.qth_locator.
+  # Hodnoty NOAA SWPC (Kp, SFI a sluneční vítr) pro box Šíření.
   enabled: true
   refresh_seconds: 3600
-
-qrz:
-  # Obecný (ne hard-coded pro konkrétní prefix) síťový fallback pro
-  # zemi/DXCC, když ji offline PREFIX_TABLE (station_agent/dxcc.py) pro
-  # daný callsign nenajde -- viz DIAGNOSIS_DXCC_PREFIX_GAP.md. Nikdy
-  # nepřepisuje offline výsledek ani hodnotu dodanou zdrojem spotu, jen
-  # doplňuje to, co by jinak v GUI zůstalo jako "?".
-  # Defaultně vypnuto -- vyžaduje vlastní QRZ.com XML Subscription účet
-  # (https://www.qrz.com/XML/current_spec.html), ne sdílené/vestavěné
-  # přihlašovací údaje (viz AGENTS.md pravidlo 6).
-  enabled: false
-  username: ""
-  password: ""
-  # timeout_s: 10
-  # Jak dlouho se výsledek vyhledání (i "nenalezeno") drží v paměti, než se
-  # pro stejný callsign zkusí znovu -- viz adapters/qrz.py.
-  # cache_ttl_seconds: 86400
 
 # Pojmenované předvolby filtrů módů/pásem pro rychlý výběr v GUI -- čistě
 # lokální pohodlí, žádný vliv na rig/AUTO TUNE mimo to, co už dělá
@@ -225,16 +112,3 @@ presets:
     label: "Jen digi"
     bands: ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"]
     modes: ["FT8", "FT4", "FT2", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"]
-
-notifications:
-  # Band-opening notifikace -- lokálně odvozené z počtu odlišných stanic
-  # aktuálně viditelných na stejném pásmu (stejný signál jako scoring.py
-  # propagation faktor). Jejich důvod využije sdílený propagation snapshot
-  # z povolených NOAA URL výše; notifikační část sama síť nevolá.
-  enabled: true
-  # Kolik odlišných stanic na pásmu už považujeme za "otevřené pásmo".
-  min_distinct_stations: 5
-  # Minimální rozestup mezi opakovanými otevřeními téhož pásma.
-  cooldown_minutes: 30
-  # Nejvyšší počet band-opening událostí za klouzavou hodinu.
-  max_per_hour: 10

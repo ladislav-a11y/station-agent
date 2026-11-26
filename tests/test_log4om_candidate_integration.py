@@ -1,10 +1,11 @@
 import unittest
 from unittest.mock import MagicMock
 
+from station_agent.adapters.log4om_grid import GridSnapshot
 from station_agent.app_state import AppState
 from station_agent.config import AppConfig
 from station_agent.log4om_lookup import QSOVerificationResult, QSOVerificationStatus
-from station_agent.models import Candidate, ScoreResult
+from station_agent.models import Candidate
 from station_agent.web.server import _build_status
 
 
@@ -14,10 +15,8 @@ def candidate(callsign="OK1ABC", mode="SSB", freq_hz=14_195_000):
         mode=mode,
         freq_hz=freq_hz,
         band="20m",
-        first_seen=1.0,
         last_seen=1.0,
-        spotters={"OK1SPOT"},
-        score=ScoreResult(total=90),
+        reliability_pct=90,
     )
 
 
@@ -38,12 +37,11 @@ def build_state(candidates, checker):
     config = AppConfig()
     config.propagation.enabled = False
     config.autotune.enabled = True
-    config.scoring.min_score = 0
+    config.autotune.min_reliability = 0
     db = MagicMock()
-    db.recent_band_openings.return_value = []
-    aggregator = MagicMock()
-    aggregator.build_candidates.return_value = candidates
-    return AppState(config, db, MagicMock(), aggregator, log4om_checker=checker)
+    source = MagicMock()
+    source.fetch.return_value = GridSnapshot(tuple(candidates), status="ok")
+    return AppState(config, db, MagicMock(), source, log4om_checker=checker)
 
 
 class Log4OMCandidateIntegrationTests(unittest.TestCase):

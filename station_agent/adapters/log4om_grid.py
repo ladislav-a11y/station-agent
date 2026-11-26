@@ -1,0 +1,145 @@
+"""Čte tabulku clusteru z běžícího Log4OM2."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from station_agent.bandplan import infer_digital_mode
+from station_agent.models import Candidate
+from station_agent.modes import normalize_mode
+
+logger = logging.getLogger(__name__)
+
+_ERRORS = {
+    "log4om_not_running": "Log4OM2 neběží.",
+    "log4om_window_not_found": "Okno Log4OM2 není dostupné.",
+    "cluster_grid_not_found": "Tabulka clusteru Log4OM2 není dostupná. Otevřete ji v Log4OM2.",
+}
+
+
+@dataclass(frozen=True)
+class GridSnapshot:
+    candidates: tuple[Candidate, ...] = ()
+    status: str = "pending"
+    error: str | None = None
+
+
+def helper_path() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "station_agent" / "adapters" / "helpers" / "log4om_grid.ps1"
+    return Path(__file__).resolve().parent / "helpers" / "log4om_grid.ps1"
+
+
+def _number(text: str) -> float | None:
+    try:
+        value = float(text.replace(",", "."))
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _parse_row(row: dict) -> Candidate | None:
+    def field(name: str) -> str:
+        value = row.get(name)
+        return str(value).strip() if value is not None else ""
+
+    callsign = field("Callsign").upper()
+    band = field("Band").lower()
+    if not callsign or not band:
+        return None
+    date, utc_time = field("Date"), field("Time").upper()
+    if not re.fullmatch(r"[0-9]{12}Z", date + utc_time) or len(date) != 8:
+        return None
+    try:
+        timestamp = datetime.strptime(date + utc_time, "%Y%m%d%H%MZ").replace(
+            tzinfo=timezone.utc
+        ).timestamp()
+        hz = Decimal(field("Frequency").replace(",", ".")) * 1000
+        if not hz.is_finite() or hz <= 0 or hz != hz.to_integral_value():
+            return None
+        freq_hz = int(hz)
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+
+    mode = field("Spot Mode")
+    emission = field("Emission Type").upper()
+    if mode:
+        mode = normalize_mode(mode)
+    elif emission == "DIGITAL":
+        mode = infer_digital_mode(freq_hz)
+    elif emission in ("PHONE", "CW"):
+        mode = normalize_mode(emission)
+    else:
+        mode = "UNKNOWN"
+
+    reliability = _number(field("Reliability"))
+    bearing = _number(field("SP"))
+    modulation = field("Modulation Type").upper()
+    return Candidate(
+        callsign=callsign,
+        freq_hz=freq_hz,
+        mode=mode,
+        band=band,
+        last_seen=timestamp,
+        country=field("Country") or None,
+        reliability_pct=reliability if reliability is not None and 0 <= reliability <= 100 else None,
+        bearing_deg=bearing if bearing is not None and 0 <= bearing <= 360 else None,
+        ranking=_number(field("Ranking")),
+        reporter=field("Reporter"),
+        note=field("Note"),
+        sideband=modulation if mode == "SSB" and modulation in ("USB", "LSB") else None,
+    )
+
+
+def parse_grid(payload: str) -> GridSnapshot:
+    data = json.loads(payload)
+    if not isinstance(data, dict):
+        raise ValueError("Neplatná odpověď pomocného skriptu")
+    if data.get("ok") is False:
+        error = data.get("error")
+        message = _ERRORS.get(error) if isinstance(error, str) else None
+        return GridSnapshot(status="error", error=message or "Tabulku clusteru Log4OM2 nelze načíst.")
+    if data.get("ok") is not True or not isinstance(data.get("rows"), list):
+        raise ValueError("Odpověď pomocného skriptu neobsahuje řádky")
+
+    newest: dict[tuple[str, str, str], Candidate] = {}
+    for row in data["rows"]:
+        candidate = _parse_row(row) if isinstance(row, dict) else None
+        if candidate is None:
+            continue
+        key = candidate.callsign, candidate.band, candidate.mode
+        previous = newest.get(key)
+        if previous is None or candidate.last_seen > previous.last_seen:
+            newest[key] = candidate
+    return GridSnapshot(tuple(newest.values()), status="ok")
+
+
+class Log4OMGridSource:
+    name = "log4om"
+
+    def fetch(self) -> GridSnapshot:
+        try:
+            result = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(helper_path())],
+                capture_output=True,
+                encoding="utf-8-sig",
+                timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=True,
+                stdin=subprocess.DEVNULL,
+            )
+            return parse_grid(result.stdout)
+        except subprocess.TimeoutExpired:
+            return GridSnapshot(status="error", error="Čtení tabulky clusteru Log4OM2 překročilo 20 sekund.")
+        except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+            logger.warning("Čtení tabulky clusteru Log4OM2 selhalo: %s", exc)
+            return GridSnapshot(status="error", error="Tabulku clusteru Log4OM2 nelze načíst.")

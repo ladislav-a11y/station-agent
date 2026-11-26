@@ -15,7 +15,7 @@ SUPPORTED_MODES: list[str] = [
     "OTHER_DIGITAL",
 ]
 
-# Aliasy, jak módy hlásí reálné zdroje (DX cluster/RBN/PSKReporter).
+# Aliasy, jak módy hlásí reálné zdroje.
 _ALIASES: dict[str, str] = {
     "USB": "SSB",
     "LSB": "SSB",

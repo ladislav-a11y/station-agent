@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -39,11 +40,10 @@ class ManualTuneAppStateTests(unittest.TestCase):
         self.assertEqual(self.app_state.rig.get_mode(), target.mode)
         self.assertIsNotNone(self.app_state.current_rig_state)
         self.assertEqual(self.app_state.current_rig_state.callsign, target.callsign)
-        # Bearing/vzdálenost/země musí být na rig live k dispozici stejně
+        # Bearing a země musí být na rig live k dispozici stejně
         # jako u kandidáta, ne jen v seznamu kandidátů.
         self.assertEqual(self.app_state.current_rig_state.country, target.country)
         self.assertEqual(self.app_state.current_rig_state.bearing_deg, target.bearing_deg)
-        self.assertEqual(self.app_state.current_rig_state.distance_km, target.distance_km)
         self.assertIs(self.app_state.last_decision, decision)
         self.assertIn("NALADIT", decision.reason)
 
@@ -132,8 +132,7 @@ class ManualTuneAppStateTests(unittest.TestCase):
     def test_manual_tune_rejects_invalid_mode_frequency_combination_without_touching_rig(self):
         """Ochrana do hloubky (viz MODE_FREQUENCY_VALIDATION_RESEARCH.md bod 6):
         i kdyby se kvůli chybě jinde v kódu do latest_candidates dostal
-        kandidát s neplatnou kombinací (freq_hz, mode) mimo běžnou cestu
-        přes aggregator.build_candidates(), NALADIT ho nesmí poslat do
+        kandidát s neplatnou kombinací (freq_hz, mode) z Log4OM2, NALADIT ho nesmí poslat do
         riggu -- musí selhat a stav (last_decision) reportovat jako chybu."""
         self.app_state.refresh_candidates()
         bad_candidate = Candidate(
@@ -141,8 +140,7 @@ class ManualTuneAppStateTests(unittest.TestCase):
             freq_hz=7_000_000,  # CW segment 40 m
             mode="SSB",  # SSB je zde neplatné
             band="40m",
-            first_seen=0.0,
-            last_seen=0.0,
+            last_seen=time.time(),
         )
         self.app_state.latest_candidates = [bad_candidate]
 
@@ -209,6 +207,9 @@ class ManualTuneApiTests(unittest.TestCase):
         cls.server.server_close()
         cls.app_state.db.close()
 
+    def setUp(self):
+        self.app_state.refresh_candidates()
+
     def _get(self, path: str):
         with urllib.request.urlopen(f"{self.base_url}{path}", timeout=5) as resp:
             return resp.status, json.loads(resp.read())
@@ -264,8 +265,7 @@ class ManualTuneApiTests(unittest.TestCase):
     def test_post_tune_invalid_mode_frequency_combination_returns_502_without_moving_rig(self):
         """API úroveň stejné ochrany do hloubky jako
         test_manual_tune_rejects_invalid_mode_frequency_combination_without_touching_rig:
-        neplatná kombinace se do latest_candidates dostat běžně nemůže
-        (aggregator ji vyfiltruje), ale kdyby se přece jen dostala, /api/tune
+        neplatná kombinace může být vidět v tabulce, ale /api/tune
         ji nesmí poslat do riggu -- musí vrátit 502 s diagnostickým hlášením."""
         _, status_before = self._get("/api/status")
         bad_candidate = Candidate(
@@ -273,8 +273,7 @@ class ManualTuneApiTests(unittest.TestCase):
             freq_hz=7_000_000,
             mode="SSB",
             band="40m",
-            first_seen=0.0,
-            last_seen=0.0,
+            last_seen=time.time(),
         )
         self.app_state.latest_candidates = [bad_candidate]
 
