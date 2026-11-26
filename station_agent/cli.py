@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        app_state.db.clear_all_data()
+        app_state.db.clear_runtime_data()
     except RuntimeError as exc:
         logger.error(
             "Vyčištění databáze při startu selhalo, Station Agent se nespustí "

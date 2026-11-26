@@ -22,7 +22,7 @@ const state = {
   rig: null,
   tunePending: false,
   qsoPending: false,
-  presets: [],
+  presets: null,
 };
 
 function tunedCandidate() {
@@ -160,54 +160,114 @@ function renderCandidates() {
   }
 }
 
-async function postFilters() {
-  try {
-    const payload = {
-      bands: BAND_ORDER.filter((b) => state.bands.has(b)),
-      modes: MODE_ORDER.filter((m) => state.modes.has(m)),
-      exclude_worked_qsos: document.getElementById("exclude-worked-qsos").checked,
-    };
-    await fetch("/api/filters", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-  } catch (err) {
-    console.error("postFilters selhalo", err);
-  }
-}
+let filterQueue = Promise.resolve();
+let filterRevision = 0;
+let pendingFilterRequests = 0;
+let candidateRequest = 0;
+let appliedCandidateRequest = 0;
 
-function onFilterChange() {
-  document.getElementById("filter-preset").value = "";
-  renderCandidates();
-  postFilters();
-}
-
-function buildPresetSelect(presets) {
-  state.presets = presets || [];
-  const select = document.getElementById("filter-preset");
-  for (const preset of state.presets) {
-    const option = document.createElement("option");
-    option.value = preset.key;
-    option.textContent = preset.label;
-    select.appendChild(option);
-  }
-  select.addEventListener("change", () => {
-    const preset = state.presets.find((p) => p.key === select.value);
-    if (!preset) return;
-    state.bands = new Set(preset.bands);
-    state.modes = new Set(preset.modes);
-    buildFilterCheckboxes("mode-filters", MODE_ORDER, MODE_LABELS, state.modes, onFilterChange);
-    buildFilterCheckboxes("band-filters", BAND_ORDER, null, state.bands, onFilterChange);
-    renderCandidates();
-    postFilters();
+function postFilters(payload) {
+  const revision = ++filterRevision;
+  pendingFilterRequests++;
+  const result = document.getElementById("filter-result");
+  result.textContent = "";
+  filterQueue = filterQueue.then(async () => {
+    try {
+      const res = await fetch("/api/filters", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const status = await res.json();
+      if (revision === filterRevision) renderFilterStatus(status);
+    } catch (err) {
+      result.textContent = "Filtry se nepodařilo uložit.";
+      console.error("Uložení filtrů selhalo", err);
+    } finally {
+      pendingFilterRequests--;
+      if (revision === filterRevision) {
+        refreshStatus();
+        refreshCandidates();
+      }
+    }
   });
+  return filterQueue;
 }
+
+function sameSelection(selected, values) {
+  const other = new Set(values);
+  return selected.size === other.size && [...selected].every((item) => other.has(item));
+}
+
+function syncPreset() {
+  const select = document.getElementById("filter-preset");
+  select.value = state.presets.find((preset) =>
+    sameSelection(state.bands, preset.bands) && sameSelection(state.modes, preset.modes)
+  )?.key ?? "";
+}
+
+function renderFilterSelection(bands, modes, initialize = false) {
+  const modesChanged = initialize || !sameSelection(state.modes, modes);
+  const bandsChanged = initialize || !sameSelection(state.bands, bands);
+  if (modesChanged) {
+    state.modes = new Set(modes);
+    buildFilterCheckboxes("mode-filters", MODE_ORDER, MODE_LABELS, state.modes, () => {
+      syncPreset();
+      renderCandidates();
+      postFilters({ modes: [...state.modes] });
+    });
+  }
+  if (bandsChanged) {
+    state.bands = new Set(bands);
+    buildFilterCheckboxes("band-filters", BAND_ORDER, null, state.bands, () => {
+      syncPreset();
+      renderCandidates();
+      postFilters({ bands: [...state.bands] });
+    });
+  }
+  syncPreset();
+  if (modesChanged || bandsChanged) renderCandidates();
+}
+
+function renderFilterStatus(status) {
+  const initialize = state.presets === null;
+  const presets = status.presets;
+  if (JSON.stringify(presets) !== JSON.stringify(state.presets)) {
+    state.presets = presets;
+    const select = document.getElementById("filter-preset");
+    select.options.length = 1; // Vlastní
+    for (const preset of presets) {
+      const option = document.createElement("option");
+      option.value = preset.key;
+      option.textContent = preset.label;
+      select.appendChild(option);
+    }
+  }
+  const log4omFilter = document.getElementById("exclude-worked-qsos");
+  log4omFilter.checked = Boolean(status.log4om_verification.filter_enabled);
+  log4omFilter.disabled = !status.log4om_verification.configured;
+  document.getElementById("log4om-filter-group").hidden = !status.log4om_verification.configured;
+  renderLog4OMStatus(status);
+  renderFilterSelection(status.bands, status.modes, initialize);
+}
+
+document.getElementById("filter-preset").addEventListener("change", (event) => {
+  const preset = state.presets?.find((p) => p.key === event.currentTarget.value);
+  if (!preset) return;
+  renderFilterSelection(preset.bands, preset.modes);
+  postFilters({ bands: preset.bands, modes: preset.modes });
+});
 
 async function refreshCandidates() {
+  if (pendingFilterRequests) return;
+  const request = ++candidateRequest;
+  const revision = filterRevision;
   try {
-    const res = await fetch("/api/candidates");
+    const res = await fetch("/api/candidates", { cache: "no-store" });
     const data = await res.json();
+    if (request < appliedCandidateRequest || revision !== filterRevision) return;
+    appliedCandidateRequest = request;
     state.candidates = data.candidates;
     renderCandidates();
   } catch (err) {
@@ -317,9 +377,10 @@ function renderDecision(status) {
 }
 
 function fillAutotuneForm(status) {
-  document.getElementById("at-min-reliability").value = status.autotune.min_reliability;
-  document.getElementById("at-min-hold").value = status.autotune.min_hold_seconds;
-  document.getElementById("at-min-delta").value = status.autotune.min_reliability_delta;
+  for (const [id, key] of Object.entries(autotuneFields)) {
+    const input = document.getElementById(id);
+    if (input !== document.activeElement) input.value = status.autotune[key];
+  }
 }
 
 // AUTO TUNE a HOLD jsou vzájemně výlučné (backend to vynucuje taky, viz
@@ -387,7 +448,8 @@ function syncHeaderHeight() {
   document.documentElement.style.setProperty("--app-header-height", `${header.offsetHeight}px`);
 }
 
-let statusLoaded = false;
+let statusRequest = 0;
+let appliedStatusRequest = 0;
 let tuningQueue = Promise.resolve();
 let tuningRevision = 0;
 let pendingTuningRequests = 0;
@@ -414,29 +476,23 @@ function postTuning(path, payload) {
 }
 
 async function refreshStatus() {
+  const request = ++statusRequest;
   const revision = tuningRevision;
-  const wasIdle = pendingTuningRequests === 0;
+  const tuningWasIdle = pendingTuningRequests === 0;
+  const filters = filterRevision;
+  const filtersWereIdle = pendingFilterRequests === 0;
   try {
-    const res = await fetch("/api/status");
+    const res = await fetch("/api/status", { cache: "no-store" });
     const status = await res.json();
-    if (wasIdle && revision === tuningRevision) renderTuningStatus(status);
-    renderSourcesStatus(status);
-    renderLog4OMStatus(status);
-    renderPropagation(status);
-    const log4omFilter = document.getElementById("exclude-worked-qsos");
-    log4omFilter.checked = Boolean(status.log4om_verification.filter_enabled);
-    log4omFilter.disabled = !status.log4om_verification.configured;
-    document.getElementById("log4om-filter-group").hidden = !status.log4om_verification.configured;
-    if (!statusLoaded) {
-      state.modes = new Set(status.modes);
-      state.bands = new Set(status.bands);
-      buildFilterCheckboxes("mode-filters", MODE_ORDER, MODE_LABELS, state.modes, onFilterChange);
-      buildFilterCheckboxes("band-filters", BAND_ORDER, null, state.bands, onFilterChange);
+    if (request < appliedStatusRequest) return;
+    appliedStatusRequest = request;
+    if (tuningWasIdle && revision === tuningRevision) {
+      renderTuningStatus(status);
       fillAutotuneForm(status);
-      buildPresetSelect(status.presets);
-      statusLoaded = true;
-      renderCandidates();
     }
+    renderSourcesStatus(status);
+    renderPropagation(status);
+    if (filtersWereIdle && filters === filterRevision) renderFilterStatus(status);
   } catch (err) {
     console.error("refreshStatus selhalo", err);
   }
@@ -501,10 +557,8 @@ document.getElementById("qso-button").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("exclude-worked-qsos").addEventListener("change", async () => {
-  await postFilters();
-  await refreshCandidates();
-  await refreshStatus();
+document.getElementById("exclude-worked-qsos").addEventListener("change", (event) => {
+  postFilters({ exclude_worked_qsos: event.currentTarget.checked });
 });
 
 function formatTimestamp(ts) {
@@ -529,15 +583,13 @@ async function refreshQsoHistory() {
   } catch (err) { console.error("refreshQsoHistory selhalo", err); }
 }
 
-function autotuneSettings() {
-  return {
-    min_reliability: Number(document.getElementById("at-min-reliability").value),
-    min_hold_seconds: Number(document.getElementById("at-min-hold").value),
-    min_reliability_delta: Number(document.getElementById("at-min-delta").value),
-  };
-}
+const autotuneFields = {
+  "at-min-reliability": "min_reliability",
+  "at-min-hold": "min_hold_seconds",
+  "at-min-delta": "min_reliability_delta",
+};
 
-async function updateAutotune(payload = autotuneSettings()) {
+async function updateAutotune(payload) {
   try {
     const { ok } = await postTuning("/api/autotune", payload);
     if (ok) return;
@@ -549,20 +601,21 @@ async function updateAutotune(payload = autotuneSettings()) {
 
 document.getElementById("autotune-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  await updateAutotune();
+  await updateAutotune(Object.fromEntries(Object.entries(autotuneFields).map(([id, key]) =>
+    [key, Number(document.getElementById(id).value)]
+  )));
 });
 
 StationAutotuneControls.bind({ document, isHoldActive: () => autotuneModeState.hold, updateAutotune });
-for (const id of ["at-min-reliability", "at-min-hold", "at-min-delta"]) {
-  document.getElementById(id).addEventListener("change", () => updateAutotune());
+for (const [id, key] of Object.entries(autotuneFields)) {
+  document.getElementById(id).addEventListener("change", (event) => {
+    updateAutotune({ [key]: Number(event.currentTarget.value) });
+  });
 }
 
-// Ukončit: zastaví polling i webový server a vyčistí obsah databáze (viz
-// web/server.py POST /api/shutdown a _perform_shutdown). Potvrzovací dialog
-// potvrzuje vyčištění místní historie ladění, QSO a nastavení.
 document.getElementById("shutdown-button").addEventListener("click", async () => {
   const confirmed = window.confirm(
-    "Opravdu ukončit Station Agenta? Zastaví se polling i webové GUI a vyčistí se obsah databáze station_agent.sqlite3."
+    "Opravdu ukončit Station Agenta? Místní historie ladění a QSO se vymaže. Nastavení se zachová."
   );
   if (!confirmed) return;
 

@@ -330,8 +330,7 @@ class MissingConfigStartupTests(unittest.TestCase):
 
 
 class StartupDatabaseCleanupTests(unittest.TestCase):
-    def test_normal_startup_clears_database_before_binding_server(self):
-        """Ověří úklid místní databáze před spuštěním serveru."""
+    def test_normal_startup_clears_history_and_restores_preferences_before_binding(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             config_path = str(Path(temp_dir) / "config.yaml")
             database_path = str(Path(temp_dir) / "station.sqlite3")
@@ -343,28 +342,44 @@ class StartupDatabaseCleanupTests(unittest.TestCase):
                 "    enabled: false\n"
                 "propagation:\n"
                 "  enabled: false\n"
+                "log4om_lookup:\n"
+                "  enabled: true\n"
+                "  path: unused.mdb\n"
             )
             Path(config_path).write_text(config_text, encoding="utf-8")
             with Database(database_path) as db:
                 db.log_autotune("OK1ABC", 14_195_000, "SSB", "test reason")
                 db.log_qso("OK1ABC", 14_195_000, "SSB", "20m")
-                db.save_filter_preferences(["20m"], ["SSB"])
-                db.save_autotune_preferences(True, False, 30.0, 5.0, 50)
-                db.save_exclude_worked_qsos_preference(True)
+                db.save_filter_preferences(["20m"], [])
+                db.save_autotune_preferences(False, True, 30.0, 5.0, 50)
+                db.save_exclude_worked_qsos_preference(False)
 
             with mock.patch(
                 "station_agent.cli.create_server",
                 side_effect=OSError("nechceme tu skutečný server, jen ověřit pořadí kroků"),
-            ):
+            ) as bind:
                 exit_code = main(["--config", config_path])
 
             self.assertEqual(exit_code, 1)
+            state = bind.call_args.args[0]
+            self.assertEqual(state.config.bands, ["20m"])
+            self.assertEqual(state.config.modes, [])
+            self.assertTrue(state.config.autotune.hold)
+            self.assertFalse(state.config.autotune.enabled)
+            self.assertEqual(state.config.autotune.min_hold_seconds, 30.0)
+            self.assertEqual(state.config.autotune.min_reliability_delta, 5.0)
+            self.assertEqual(state.config.autotune.min_reliability, 50)
+            self.assertIsNotNone(state.log4om_checker)
+            self.assertFalse(state.log4om_filter_enabled)
             with Database(database_path) as db:
                 self.assertEqual(db.autotune_history(), [])
                 self.assertEqual(db.recent_qsos(), [])
-                self.assertIsNone(db.load_filter_preferences())
-                self.assertIsNone(db.load_autotune_preferences())
-                self.assertIsNone(db.load_exclude_worked_qsos_preference())
+                self.assertEqual(db.load_filter_preferences(), (["20m"], []))
+                self.assertEqual(db.load_autotune_preferences(), {
+                    "enabled": False, "hold": True, "min_hold_seconds": 30.0,
+                    "min_reliability_delta": 5.0, "min_reliability": 50,
+                })
+                self.assertIs(db.load_exclude_worked_qsos_preference(), False)
 
             # Config a kód musí zůstat nedotčené -- čištění se smí týkat
             # výhradně obsahu databáze.
@@ -373,7 +388,7 @@ class StartupDatabaseCleanupTests(unittest.TestCase):
             self.assertTrue((REPO_ROOT / "station_agent" / "cli.py").exists())
 
     def test_main_exits_cleanly_and_skips_candidate_load_when_startup_cleanup_fails(self):
-        """Při selhání vyčištění databáze (RuntimeError z clear_all_data,
+        """Při selhání vyčištění databáze (RuntimeError z clear_runtime_data,
         viz db.py) nesmí Station Agent pokračovat s neověřeným stavem --
         refresh_candidates (první načtení dat) se nesmí vůbec zavolat."""
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -390,7 +405,7 @@ class StartupDatabaseCleanupTests(unittest.TestCase):
                 encoding="utf-8",
             )
             with mock.patch(
-                "station_agent.cli.Database.clear_all_data",
+                "station_agent.cli.Database.clear_runtime_data",
                 side_effect=RuntimeError("boom"),
             ), mock.patch(
                 "station_agent.cli.AppState.refresh_candidates"

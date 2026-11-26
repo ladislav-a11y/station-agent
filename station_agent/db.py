@@ -100,19 +100,23 @@ class Database:
 
     # -- GUI filtry -----------------------------------------------------------
 
-    def save_filter_preferences(self, bands: list[str], modes: list[str]) -> None:
-        """Atomicky zapamatuje poslední volbu předvolby módů/pásem."""
-        self._conn.execute(
-            """
-            INSERT INTO filter_preferences (id, bands_json, modes_json)
-            VALUES (1, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                bands_json = excluded.bands_json,
-                modes_json = excluded.modes_json
-            """,
-            (json.dumps(bands), json.dumps(modes)),
-        )
-        self._conn.commit()
+    def save_filter_preferences(
+        self, bands: list[str], modes: list[str], *, exclude_worked_qsos: bool | None = None
+    ) -> None:
+        """Atomicky uloží módy, pásma a případnou změnu filtru hotových QSO."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO filter_preferences (id, bands_json, modes_json)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    bands_json = excluded.bands_json,
+                    modes_json = excluded.modes_json
+                """,
+                (json.dumps(bands), json.dumps(modes)),
+            )
+            if exclude_worked_qsos is not None:
+                self._write_exclude_worked_qsos_preference(exclude_worked_qsos)
 
     def load_filter_preferences(self) -> tuple[list[str], list[str]] | None:
         """Vrátí poslední GUI filtry, nebo ``None`` před první volbou."""
@@ -183,6 +187,10 @@ class Database:
     def save_exclude_worked_qsos_preference(self, enabled: bool) -> None:
         """Atomicky zapamatuje poslední stav přepínače "Skrýt přesná QSO
         potvrzená v Log4OM2" (viz web/server.py POST /api/filters)."""
+        with self._conn:
+            self._write_exclude_worked_qsos_preference(enabled)
+
+    def _write_exclude_worked_qsos_preference(self, enabled: bool) -> None:
         self._conn.execute(
             """
             INSERT INTO log4om_filter_preference (id, exclude_worked_qsos)
@@ -191,7 +199,6 @@ class Database:
             """,
             (int(enabled),),
         )
-        self._conn.commit()
 
     def load_exclude_worked_qsos_preference(self) -> bool | None:
         """Vrátí poslední uložený stav přepínače, nebo ``None`` před první
@@ -265,9 +272,8 @@ class Database:
     #: Všechny tabulky s daty, které `clear_all_data()` maže. Soubor,
     #: schéma (`SCHEMA` výše) a config.yaml zůstávají nedotčené -- mažou
     #: se jen řádky.
-    DATA_TABLES = (
-        "autotune_log",
-        "qso_history",
+    RUNTIME_DATA_TABLES = ("autotune_log", "qso_history")
+    DATA_TABLES = RUNTIME_DATA_TABLES + (
         "filter_preferences",
         "autotune_preferences",
         "log4om_filter_preference",
@@ -286,11 +292,18 @@ class Database:
         vyhodí ``RuntimeError`` a transakci vrátí zpět, aby volající nikdy
         nepokračoval s neověřeným nebo částečně vyčištěným stavem.
         """
+        return self._clear_data(self.DATA_TABLES)
+
+    def clear_runtime_data(self) -> dict[str, int]:
+        """Smaže historii a provozní cache a zachová uživatelské předvolby."""
+        return self._clear_data(self.RUNTIME_DATA_TABLES)
+
+    def _clear_data(self, data_tables: tuple[str, ...]) -> dict[str, int]:
         try:
             existing = {
                 row[0] for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
             }
-            tables = self.DATA_TABLES + tuple(
+            tables = data_tables + tuple(
                 table for table in self.LEGACY_DATA_TABLES if table in existing
             )
             removed = {

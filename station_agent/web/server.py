@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sqlite3
 import sys
 import threading
 import time
@@ -154,7 +155,7 @@ def _perform_shutdown(
         except Exception:
             logger.exception("Uzavření spojení s riggem při ukončení selhalo")
         try:
-            app_state.db.clear_all_data()
+            app_state.db.clear_runtime_data()
         except RuntimeError:
             logger.exception("Vyčištění databáze při ukončení selhalo")
         finally:
@@ -404,28 +405,34 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                         cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
                         cfg.min_reliability,
                     )
-            else:  # /api/filters -- GUI checkboxy pro povolené módy/pásma
+            else:  # /api/filters
+                if not isinstance(payload, dict) or any(
+                    key in payload and not isinstance(payload[key], list)
+                    for key in ("bands", "modes")
+                ):
+                    self._send_json({"error": "Neplatný výběr filtrů."}, status=400)
+                    return
                 with app_state.lock:
-                    if "bands" in payload:
-                        bands = [b for b in payload["bands"] if b in SUPPORTED_BANDS]
-                        app_state.config.bands = bands
-                    if "modes" in payload:
-                        modes = [m for m in payload["modes"] if m in SUPPORTED_MODES]
-                        app_state.config.modes = modes
+                    bands = [b for b in payload.get("bands", app_state.config.bands) if b in SUPPORTED_BANDS]
+                    modes = [m for m in payload.get("modes", app_state.config.modes) if m in SUPPORTED_MODES]
+                    exclude_worked = None
                     if "exclude_worked_qsos" in payload:
-                        # Přepínač ovládá výhradně kandidátní filtr. Nemění
-                        # žádnou konfiguraci AUTO TUNE a bez checkeru se
-                        # nemůže tvářit jako aktivní.
-                        app_state.log4om_filter_enabled = bool(
+                        exclude_worked = bool(
                             payload["exclude_worked_qsos"]
                         ) and app_state.log4om_checker is not None
-                        app_state.log4om_verification = None
-                        app_state.db.save_exclude_worked_qsos_preference(
-                            app_state.log4om_filter_enabled
+                    try:
+                        app_state.db.save_filter_preferences(
+                            bands, modes, exclude_worked_qsos=exclude_worked
                         )
-                    app_state.db.save_filter_preferences(
-                        app_state.config.bands, app_state.config.modes
-                    )
+                    except sqlite3.Error:
+                        logger.exception("Uložení filtrů selhalo")
+                        self._send_json({"error": "Filtry se nepodařilo uložit."}, status=500)
+                        return
+                    app_state.config.bands = bands
+                    app_state.config.modes = modes
+                    if exclude_worked is not None:
+                        app_state.log4om_filter_enabled = exclude_worked
+                        app_state.log4om_verification = None
                     app_state.apply_candidate_filters()
 
             self._send_json(_build_status(app_state))

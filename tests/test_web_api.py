@@ -197,6 +197,15 @@ assert.equal(
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the filter refresh regression")
+    def test_filter_controls_resync_after_restart_and_ignore_stale_status_while_posting(self):
+        result = subprocess.run(
+            [shutil.which("node"), str(Path(__file__).with_name("filter_status_scenario.js")),
+             str(server_module.STATIC_DIR / "app.js")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_gui_has_visible_shutdown_button_wired_to_shutdown_endpoint(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
@@ -831,6 +840,30 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         finally:
             self._post_json("/api/filters", {"bands": original_bands, "modes": original_modes})
 
+    def test_filter_save_failure_rolls_back_and_leaves_active_filters_unchanged(self):
+        state = self.app_state
+        db = state.db
+        original = db.load_filter_preferences()
+        bands, modes = state.config.bands, state.config.modes
+        db._conn.execute("""
+            CREATE TEMP TRIGGER reject_worked_setting
+            BEFORE INSERT ON log4om_filter_preference
+            BEGIN SELECT RAISE(ABORT, 'cannot write preference'); END
+        """)
+        try:
+            with self.assertLogs("station_agent.web.server", level="ERROR"):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self._post_json("/api/filters", {
+                        "bands": [], "modes": [], "exclude_worked_qsos": True,
+                    })
+            with raised.exception as response:
+                self.assertEqual(response.code, 500)
+                self.assertEqual(json.load(response)["error"], "Filtry se nepodařilo uložit.")
+            self.assertEqual((state.config.bands, state.config.modes), (bands, modes))
+            self.assertEqual(db.load_filter_preferences(), original)
+        finally:
+            db._conn.execute("DROP TRIGGER reject_worked_setting")
+
 
 class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
     """Regrese: praktický test GUI odhalil, že AUTO TUNE naladil ZS6DEF na
@@ -1035,8 +1068,7 @@ class AbruptSocketDisconnectIntegrationTests(unittest.TestCase):
 class ShutdownEndpointTests(unittest.TestCase):
     """POST /api/shutdown je tlačítko "Ukončit" v GUI (DoD): musí v tomto
     pořadí zastavit polling, zastavit web server, uzavřít spojení a teprve
-    pak vyčistit obsah databáze -- soubor a schéma zůstávají zachované,
-    mažou se jen řádky (viz Database.clear_all_data)."""
+    pak vyčistit provozní data a zachovat předvolby."""
 
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -1103,7 +1135,7 @@ class ShutdownEndpointTests(unittest.TestCase):
 
         check_conn = sqlite3.connect(self.db_path)
         try:
-            for table in Database.DATA_TABLES:
+            for table in Database.RUNTIME_DATA_TABLES:
                 count = check_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 self.assertEqual(count, 0, table)
             # Soubor a schéma zůstávají zachované -- žádná tabulka nezmizela.
@@ -1115,6 +1147,13 @@ class ShutdownEndpointTests(unittest.TestCase):
             check_conn.close()
         for table in Database.DATA_TABLES:
             self.assertIn(table, tables)
+        with Database(self.db_path) as db:
+            self.assertEqual(db.load_filter_preferences(), (["20m"], ["SSB"]))
+            self.assertEqual(db.load_autotune_preferences(), {
+                "enabled": True, "hold": False, "min_hold_seconds": 30.0,
+                "min_reliability_delta": 5.0, "min_reliability": 50,
+            })
+            self.assertIs(db.load_exclude_worked_qsos_preference(), True)
 
         # DoD: čištění při ukončení smí smazat jen řádky v DB, nikdy config
         # ani zdrojový kód -- tmpdir obsahuje výhradně databázový soubor a

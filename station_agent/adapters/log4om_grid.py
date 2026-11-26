@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
-from station_agent.bandplan import resolve_spot_mode
+from station_agent.bandplan import freq_to_band, resolve_spot_mode
 from station_agent.models import Candidate
 from station_agent.modes import normalize_mode
 
@@ -55,8 +55,7 @@ def _parse_row(row: dict) -> Candidate | None:
         return str(value).strip() if value is not None else ""
 
     callsign = field("Callsign").upper()
-    band = field("Band").lower()
-    if not callsign or not band:
+    if not callsign:
         return None
     date, utc_time = field("Date"), field("Time").upper()
     if not re.fullmatch(r"[0-9]{12}Z", date + utc_time) or len(date) != 8:
@@ -71,13 +70,18 @@ def _parse_row(row: dict) -> Candidate | None:
         freq_hz = int(hz)
     except (InvalidOperation, ValueError, OverflowError):
         return None
+    band = freq_to_band(freq_hz)
+    if band is None:
+        return None
 
     spot_mode = field("Spot Mode").upper()
     emission = field("Emission Type").upper()
     reported = spot_mode or emission
+    if spot_mode == "DIGITAL" and emission and normalize_mode(emission) not in {"SSB", "CW"}:
+        reported = emission
     reported_mode = normalize_mode(reported) if reported else "UNKNOWN"
     modulation = field("Modulation Type").upper()
-    sideband = next((value for value in (modulation, reported) if value in ("USB", "LSB")), None)
+    sideband = next((value for value in (reported, modulation) if value in ("USB", "LSB")), None)
     mode = resolve_spot_mode(freq_hz, reported_mode, sideband=sideband)
     mode_corrected = bool(reported) and mode != reported_mode and (reported != "DIGITAL" or mode == "CW")
 
