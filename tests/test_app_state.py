@@ -202,32 +202,65 @@ class AutoTuneSnapshotTests(unittest.TestCase):
         minimum_delta = replace(self.other, reliability_pct=50)
         self.assertEqual(self.poll((unknown, minimum_delta), 121).candidate, minimum_delta)
 
-    def test_mode_band_and_worked_filters_hide_spot_without_discarding_hold_or_delta(self):
-        for bands, modes, hide_worked in (
-            (["40m"], ["SSB", "CW"], False),
-            (["20m", "40m"], ["CW"], False),
-            (["20m", "40m"], ["SSB", "CW"], True),
-        ):
-            with self.subTest(bands=bands, modes=modes, hide_worked=hide_worked):
-                self.app.config.bands, self.app.config.modes = bands, modes
-                checker = Mock()
-                checker.check.side_effect = lambda call, mode, freq: QSOVerificationResult(
-                    QSOVerificationStatus.MATCH if call == self.current.callsign
-                    else QSOVerificationStatus.NO_MATCH,
-                    "ověřeno",
-                )
-                self.app.log4om_checker = checker
-                self.app.log4om_filter_enabled = hide_worked
-                self.assertIn("doba držení", self.poll((self.other, self.current), 119).reason)
-                status = self.status(119)
-                self.assertEqual(status["rig"]["spot_status"], "hidden")
-                self.assertEqual(status["rig"]["reliability_pct"], 95)
-                self.assertIn("rozdíl Reliability -55 p. b.", self.poll((self.other, self.current), 120).reason)
-                self.assertEqual(checker.check.called, hide_worked)
-        self.app.log4om_filter_enabled = False
-        self.assertIn("již nejlepší kandidát", self.poll((self.other, self.current), 121).reason)
-        self.assertEqual(self.status(121)["rig"]["spot_status"], "visible")
+    def test_filtered_current_station_stays_only_when_no_candidate_meets_minimum(self):
+        self.app.config.modes = ["CW"]
+        self.app.config.autotune.min_reliability = 41
+        decision = self.poll((self.other, self.current), 1)
+        self.assertEqual(decision.action, "NONE")
+        self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
+        self.assertIn("minimální Reliability 41 %", decision.reason)
+        status = self.status(1)
+        self.assertEqual(status["rig"]["spot_status"], "hidden")
+        self.assertEqual(status["rig"]["reliability_pct"], 95)
+        self.assertIsNone(status["autotune"]["autotune_remaining_seconds"])
         self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.app.config.autotune.min_reliability = 40
+        self.assertEqual(self.app.run_autotune_cycle(self.now + 2).candidate, self.other)
+
+    def test_merged_spot_keeps_hold_and_delta_until_worked_filter_excludes_it(self):
+        merged = replace(self.current, freq_hz=14_205_000, reliability_pct=30)
+        self.source.fetch.return_value = GridSnapshot(
+            (merged, self.other), observed_candidates=(self.current, merged, self.other), status="ok"
+        )
+        self.app.refresh_candidates(self.now + 1)
+        self.assertEqual(self.status(1)["rig"]["spot_status"], "hidden")
+        self.assertIn("doba držení", self.app.run_autotune_cycle(self.now + 1).reason)
+        self.assertIn("rozdíl Reliability -55 p. b.", self.app.run_autotune_cycle(self.now + 120).reason)
+
+        checker = Mock()
+        checker.check.side_effect = lambda call, mode, freq: QSOVerificationResult(
+            QSOVerificationStatus.MATCH if freq == self.current.freq_hz else QSOVerificationStatus.NO_MATCH,
+            "ověřeno",
+        )
+        self.app.log4om_checker = checker
+        self.app.log4om_filter_enabled = True
+        self.app.apply_candidate_filters(self.now + 120)
+        decision = self.app.run_autotune_cycle(self.now + 120)
+        self.assertEqual(decision.candidate, self.other)
+        self.assertIn("filtru potvrzených QSO", decision.reason)
+        checker.check.assert_any_call(self.current.callsign, self.current.mode, self.current.freq_hz)
+
+    def test_actual_receiver_mode_and_band_are_used_after_external_change(self):
+        self.app.config.bands = ["20m", "40m"]
+        self.app.config.modes = ["SSB", "CW"]
+        with patch.object(self.rig, "get_mode", return_value="FT8"):
+            decision = self.poll((self.other, self.current), 1)
+        self.assertEqual(decision.candidate, self.current)
+        self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
+        with patch.object(self.rig, "get_frequency", return_value=21_195_000):
+            decision = self.poll((self.other, self.current), 2)
+        self.assertEqual(decision.candidate, self.current)
+        self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
+
+    def test_receiver_read_error_blocks_tuning_and_recovers(self):
+        self.app.config.modes = ["CW"]
+        with patch.object(self.rig, "get_status", side_effect=RigctldError("disconnected")):
+            decision = self.poll((self.other, self.current), 1)
+        self.assertEqual(decision.action, "NONE")
+        self.assertIn("přijímače nelze načíst", decision.reason)
+        self.assertEqual(self.status(1)["autotune_block_reason"], decision.reason)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.assertEqual(self.app.run_autotune_cycle(self.now + 2).candidate, self.other)
 
     def test_rig_errors_report_actual_readback_and_retry(self):
         self.source.fetch.return_value = GridSnapshot((self.other,), status="ok")
@@ -253,7 +286,7 @@ class AutoTuneSnapshotTests(unittest.TestCase):
         self.source.fetch.return_value = GridSnapshot((self.other,), status="ok")
         self.app.refresh_candidates(self.now + 1)
         with patch.object(self.rig, "set_mode", side_effect=RigctldError("disconnected")), patch.object(
-            self.rig, "get_status", side_effect=RigctldError("disconnected")
+            self.rig, "get_status", side_effect=[self.rig.get_status(), RigctldError("disconnected")]
         ):
             with self.assertRaises(RigctldError):
                 self.app.run_autotune_cycle(self.now + 1)

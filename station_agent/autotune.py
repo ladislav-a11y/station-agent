@@ -5,15 +5,26 @@ from __future__ import annotations
 import logging
 import math
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 
-from station_agent.bandplan import ModeFrequencyValidation, validate_mode_frequency
+from station_agent.bandplan import ModeFrequencyValidation, freq_to_band, validate_mode_frequency
 from station_agent.config import AutoTuneConfig
 from station_agent.db import Database
 from station_agent.models import Candidate, RigState
+from station_agent.modes import normalize_mode
 from station_agent.rig.base import RigControl
 
 logger = logging.getLogger(__name__)
+
+
+def receiver_matches_filters(
+    state: RigState, allowed_bands: Collection[str] | None, allowed_modes: Collection[str] | None
+) -> bool:
+    return (
+        (allowed_bands is None or freq_to_band(state.freq_hz) in allowed_bands)
+        and (allowed_modes is None or normalize_mode(state.mode) in allowed_modes)
+    )
 
 
 @dataclass
@@ -38,6 +49,7 @@ class AutoTuneEngine:
         unavailable_reason: str | None = None,
         empty_reason: str = "v tabulce nejsou žádné aktuální kandidáty",
         current_spot_missing: bool = False,
+        current_worked: bool = False,
     ) -> TuneDecision:
         now = time.time() if now is None else now
 
@@ -48,6 +60,14 @@ class AutoTuneEngine:
         if unavailable_reason:
             return TuneDecision("NONE", None, unavailable_reason)
 
+        current_filtered = current_worked or (current is not None and not receiver_matches_filters(
+            current, allowed_bands, allowed_modes
+        ))
+        filter_reason = "naladěná stanice neodpovídá filtru"
+        if current_worked:
+            filter_reason += " potvrzených QSO"
+        reason_prefix = f"{filter_reason}, " if current_filtered else ""
+
         had_candidates = bool(candidates)
         if allowed_modes is not None:
             candidates = [c for c in candidates if c.mode in allowed_modes]
@@ -56,7 +76,7 @@ class AutoTuneEngine:
 
         if not candidates:
             reason = "žádný kandidát neodpovídá vybranému pásmu a módu" if had_candidates else empty_reason
-            return TuneDecision("NONE", None, reason)
+            return TuneDecision("NONE", None, reason_prefix + reason)
 
         eligible = []
         known_reliability = met_minimum = False
@@ -78,11 +98,17 @@ class AutoTuneEngine:
                 reason = f"žádný kandidát nedosahuje minimální Reliability {self.cfg.min_reliability} %"
             else:
                 reason = "žádný kandidát nemá známou Reliability"
-            return TuneDecision("NONE", None, reason)
+            return TuneDecision("NONE", None, reason_prefix + reason)
         best_reliability, best = max(
             eligible,
             key=lambda entry: (entry[0], entry[1].last_seen),
         )
+
+        if current_filtered:
+            return TuneDecision(
+                "TUNE", best,
+                f"{reason_prefix}ladím na {best.callsign} (Reliability {best_reliability:g} %)",
+            )
 
         if current_spot_missing:
             return TuneDecision(

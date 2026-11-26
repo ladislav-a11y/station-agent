@@ -1052,7 +1052,7 @@ for (const [spot_status, label] of [
         self._enable_autotune()
         # GUI: SSB, FT8, RTTY, PSK31, PSK63, Other Digital zapnuté, CW vypnuté;
         # 20m/17m/15m/12m/10m zapnuté, 40m vypnuté.
-        status, _ = self._post_json(
+        status, data = self._post_json(
             "/api/filters",
             {
                 "modes": ["SSB", "FT8", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"],
@@ -1066,40 +1066,59 @@ for (const [spot_status, label] of [
         self.assertTrue(all(c.band != "40m" for c in candidates))
         self.assertFalse(any(c.callsign == "ZS6DEF" for c in candidates))
 
-        decision = self.app_state.run_autotune_cycle()
-        self.assertEqual(decision.action, "TUNE")
-        self.assertIsNotNone(decision.candidate)
-        self.assertNotEqual(decision.candidate.callsign, "ZS6DEF")
-        self.assertNotEqual(decision.candidate.mode, "CW")
-        self.assertNotEqual(decision.candidate.band, "40m")
-        self.assertEqual(self.app_state.rig.get_mode(), decision.candidate.mode)
-        self.assertNotEqual(self.app_state.rig.get_mode(), "CW")
+        self.assertEqual(data["last_decision"]["action"], "TUNE")
+        self.assertEqual(data["rig"]["callsign"], "JA1XYZ")
+        self.assertEqual(self.app_state.rig.get_mode(), "SSB")
 
-    def test_filter_change_takes_effect_at_runtime(self):
+    def test_ssb_filter_immediately_retunes_from_ft8_100_to_ssb_99(self):
+        now = time.time()
+        ft8 = Candidate("VK3ABC", 14_074_000, "FT8", "20m", now, reliability_pct=100)
+        ssb = Candidate("JA1XYZ", 14_195_000, "SSB", "20m", now, reliability_pct=99)
+        with mock.patch.object(self.app_state.source, "fetch", return_value=GridSnapshot(
+            (ft8, ssb), status="ok",
+        )) as fetch, mock.patch.object(server_module.time, "time", return_value=now):
+            self.app_state.refresh_candidates()
+            self._post_json("/api/autotune", {
+                "enabled": True, "min_reliability": 99,
+                "min_hold_seconds": 120, "min_reliability_delta": 8,
+            })
+            self.assertEqual(self.app_state.run_autotune_cycle().candidate, ft8)
+            self.assertEqual(self._get_status()["autotune"]["autotune_remaining_seconds"], 120)
+
+            # Hamlib hlásí FT8 jako obecný datový mód.
+            with mock.patch.object(self.app_state.rig, "get_mode", return_value="OTHER_DIGITAL"):
+                self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+                status, data = self._post_json("/api/filters", {"modes": ["SSB"]})
+            fetch.assert_called_once()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data["last_decision"]["action"], "TUNE")
+        self.assertEqual(data["rig"]["callsign"], ssb.callsign)
+        self.assertIn("naladěná stanice neodpovídá filtru", data["last_decision"]["reason"])
+        self.assertEqual(self.app_state.rig.set_frequency_calls, [ft8.freq_hz, ssb.freq_hz])
+        self.assertEqual(self.app_state.rig.set_mode_calls, ["FT8", "SSB"])
+
+    def test_filter_change_respects_tuning_blocks(self):
         self._enable_autotune()
-
-        # 1) Se všemi módy/pásmy povolenými AUTO TUNE naladí ZS6DEF (CW, 40m).
-        self.app_state.refresh_candidates()
-        first_decision = self.app_state.run_autotune_cycle()
-        self.assertEqual(first_decision.action, "TUNE")
-        self.assertEqual(first_decision.candidate.callsign, "ZS6DEF")
-
-        # 2) Za běhu (bez restartu) uživatel v GUI vypne CW a 40m.
-        self._post_json(
-            "/api/filters",
-            {
-                "modes": ["SSB", "FT8", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"],
-                "bands": ["20m", "17m", "15m", "12m", "10m"],
-            },
-        )
-
-        candidates = self.app_state.refresh_candidates()
-        self.assertFalse(any(c.callsign == "ZS6DEF" for c in candidates))
-
-        second_decision = self.app_state.run_autotune_cycle()
-        self.assertEqual(second_decision.action, "NONE")
-        self.assertIn("rozdíl Reliability", second_decision.reason)
-        self.assertEqual(self.app_state.rig.set_frequency_calls, [7_030_000])
+        cw = self.app_state.run_autotune_cycle().candidate
+        original = self.app_state.grid
+        cfg = self.app_state.config.autotune
+        for enabled, hold, grid, reason in (
+            (True, True, original, "HOLD"),
+            (False, False, original, "AUTO TUNE je vypnuté"),
+            (True, False, GridSnapshot(status="paused"), "čtení je pozastavené"),
+            (True, False, GridSnapshot(original.candidates, status="ok", entry="OK1ABC"), "rozepsané spojení"),
+            (True, False, GridSnapshot(status="error", error="Čtení selhalo."), "Čtení selhalo."),
+        ):
+            with self.subTest(reason=reason):
+                cfg.enabled, cfg.hold = enabled, hold
+                with mock.patch.object(self.app_state.source, "fetch", return_value=grid):
+                    self.app_state.refresh_candidates()
+                self.app_state.config.modes = ["CW", "SSB"]
+                _, data = self._post_json("/api/filters", {"modes": ["SSB"]})
+                self.assertIn(reason, data["autotune_block_reason"])
+                self.assertEqual(data["rig"]["callsign"], cw.callsign)
+                self.assertEqual(self.app_state.rig.set_frequency_calls, [cw.freq_hz])
 
 
 class _RaisingWfile:

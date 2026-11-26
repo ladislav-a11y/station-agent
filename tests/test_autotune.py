@@ -240,7 +240,7 @@ class AutoTuneEngineTests(unittest.TestCase):
         self.assertEqual(decision.candidate.callsign, "OK1ABC")
         self.assertNotEqual(decision.candidate.callsign, "ZS6DEF")
 
-    def test_filter_change_keeps_hold_and_delta_gates(self):
+    def test_filter_exclusion_bypasses_hold_and_delta_independently(self):
         cfg = AutoTuneConfig(enabled=True, hold=False, min_hold_seconds=300, min_reliability_delta=50)
         engine = AutoTuneEngine(cfg)
         cfg.min_reliability = 50
@@ -253,21 +253,14 @@ class AutoTuneEngineTests(unittest.TestCase):
         )
         best_allowed = make_candidate("OK1ABC", 60, band="20m", mode="SSB")
 
-        decision = engine.decide(
-            [best_allowed],
-            current=current,
-            now=now,
-            allowed_bands={"20m", "17m", "15m", "12m", "10m"},
-            allowed_modes={"SSB", "FT8", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"},
-        )
-
-        self.assertEqual(decision.action, "NONE")
-        self.assertIn("doba držení", decision.reason)
-        decision = engine.decide(
-            [best_allowed], current, now=now + 300, allowed_bands={"20m"}, allowed_modes={"SSB"}
-        )
-        self.assertEqual(decision.action, "NONE")
-        self.assertIn("rozdíl Reliability", decision.reason)
+        for bands, modes in (({"20m"}, {"SSB", "CW"}), ({"20m", "40m"}, {"SSB"})):
+            with self.subTest(bands=bands, modes=modes):
+                decision = engine.decide(
+                    [best_allowed], current, now=now, allowed_bands=bands, allowed_modes=modes,
+                )
+                self.assertEqual(decision.action, "TUNE")
+                self.assertEqual(decision.candidate, best_allowed)
+                self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
 
     def test_filters_do_not_affect_decision_when_current_still_allowed(self):
         cfg = AutoTuneConfig(enabled=True, hold=False, min_hold_seconds=300, min_reliability_delta=5)

@@ -5,7 +5,7 @@ from station_agent.adapters.log4om_grid import GridSnapshot
 from station_agent.app_state import AppState
 from station_agent.config import AppConfig
 from station_agent.log4om_lookup import QSOVerificationResult, QSOVerificationStatus
-from station_agent.models import Candidate
+from station_agent.models import Candidate, RigState
 from station_agent.web.server import _build_status
 
 
@@ -41,7 +41,9 @@ def build_state(candidates, checker):
     db = MagicMock()
     source = MagicMock()
     source.fetch.return_value = GridSnapshot(tuple(candidates), status="ok")
-    return AppState(config, db, MagicMock(), source, log4om_checker=checker)
+    rig = MagicMock()
+    rig.get_status.return_value = RigState(14_200_000, "SSB", 100.0)
+    return AppState(config, db, rig, source, log4om_checker=checker)
 
 
 class Log4OMCandidateIntegrationTests(unittest.TestCase):

@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 
 from station_agent.adapters.log4om_grid import READ_PAUSED, GridSnapshot, Log4OMGridSource
-from station_agent.autotune import AutoTuneEngine, TuneDecision, apply_decision
+from station_agent.autotune import AutoTuneEngine, TuneDecision, apply_decision, receiver_matches_filters
 from station_agent.band_opening import BandOpeningHistory
 from station_agent.config import AppConfig
 from station_agent.db import Database
@@ -23,6 +23,7 @@ from station_agent.log4om_lookup import (
     QSOVerificationStatus,
 )
 from station_agent.models import Candidate, RigState
+from station_agent.modes import normalize_mode
 from station_agent.propagation import PropagationService
 from station_agent.rig.base import RigControl
 from station_agent.rig.rigctld import RigctldError
@@ -53,6 +54,7 @@ class AppState:
         # důležitý: vypnutý filtr nesmí databázi ani zkusit otevřít.
         self.log4om_filter_enabled = log4om_checker is not None
         self.log4om_verification: QSOVerificationResult | None = None
+        self._worked_stations: set[tuple[str, str, int]] = set()
         self.propagation = PropagationService(
             refresh_seconds=config.propagation.refresh_seconds,
             kp_url=config.propagation.kp_url, sfi_url=config.propagation.sfi_url,
@@ -62,11 +64,15 @@ class AppState:
         self.latest_candidates: list[Candidate] = []
         self.last_decision: TuneDecision | None = None
         self._protect_log4om_entry_hold = False
+        self._grid_read_in_progress = False
+        self._rig_read_error = False
         self.lock = threading.RLock()
 
     def refresh_candidates(self, now: float | None = None) -> list[Candidate]:
         # Windows UI Automation může čekat až 20 s. Během čtení může GUI
         # dál zobrazovat poslední zveřejněný snapshot a ovládat HOLD.
+        with self.lock:
+            self._grid_read_in_progress = True
         try:
             grid = self.source.fetch()
         except Exception:
@@ -74,6 +80,7 @@ class AppState:
             grid = GridSnapshot(status="error", error="Tabulku clusteru Log4OM2 nelze načíst.")
         now = time.time() if now is None else now
         with self.lock:
+            self._grid_read_in_progress = False
             self.band_opening.record(grid, now)
             if grid.status == "paused":
                 if self.grid.status in ("ok", "paused"):
@@ -103,6 +110,7 @@ class AppState:
             if self.grid.status not in ("ok", "paused"):
                 self.latest_candidates = []
                 self.log4om_verification = None
+                self._worked_stations.clear()
                 return self.latest_candidates
             candidates = [
                 c for c in self._fresh_candidates(self.grid.candidates, now)
@@ -144,18 +152,27 @@ class AppState:
         automatické ladění pokračuje se svými původními pravidly.
         """
         checker = self.log4om_checker
+        self._worked_stations.clear()
         if checker is None or not self.log4om_filter_enabled:
             self.log4om_verification = None
             return candidates
 
-        if not candidates:
+        stations = dict.fromkeys((c.callsign, c.mode, c.freq_hz) for c in candidates)
+        current = self.current_rig_state
+        if current is not None and current.callsign is not None and receiver_matches_filters(
+            current, self.config.bands, self.config.modes
+        ):
+            # Přesný naladěný spot může být v tabulce sloučen s novější frekvencí.
+            stations.setdefault((current.callsign, current.mode, current.freq_hz))
+
+        if not stations:
             self.log4om_verification = checker.check("", "", 0)
             return candidates
 
-        usable: list[Candidate] = []
+        worked: set[tuple[str, str, int]] = set()
         last_verified: QSOVerificationResult | None = None
-        for candidate in candidates:
-            result = checker.check(candidate.callsign, candidate.mode, candidate.freq_hz)
+        for station in stations:
+            result = checker.check(*station)
             if not result.verified:
                 # Výsledek filtru je atomický: při jediné chybě nelze vědět,
                 # zda dříve kontrolované shody reprezentují konzistentní
@@ -163,29 +180,50 @@ class AppState:
                 self.log4om_verification = result
                 return candidates
             last_verified = result
-            if result.status is not QSOVerificationStatus.MATCH:
-                usable.append(candidate)
+            if result.status is QSOVerificationStatus.MATCH:
+                worked.add(station)
 
         self.log4om_verification = last_verified
-        return usable
+        self._worked_stations = worked
+        return [c for c in candidates if (c.callsign, c.mode, c.freq_hz) not in worked]
+
+    def _current_station_worked(self) -> bool:
+        current = self.current_rig_state
+        return (
+            self.log4om_filter_enabled and current is not None and current.callsign is not None
+            and (current.callsign, current.mode, current.freq_hz) in self._worked_stations
+        )
+
+    def current_station_matches_filters(self) -> bool:
+        current = self.current_rig_state
+        return current is not None and not self._current_station_worked() and receiver_matches_filters(
+            current, self.config.bands, self.config.modes
+        )
+
+    def _grid_tuning_block_reason(self) -> str | None:
+        if self.grid.status == "paused":
+            return READ_PAUSED
+        if self.grid.entry:
+            return f"v Log4OM2 máš rozepsané spojení s {self.grid.entry}"
+        if self.grid.status == "error":
+            return self.grid.error or "Tabulku clusteru Log4OM2 nelze načíst."
+        if self._grid_read_in_progress or self.grid.status != "ok":
+            return "Čekám na načtení tabulky clusteru Log4OM2."
+        return None
 
     def evaluate_autotune(self, now: float) -> TuneDecision:
         """Stejné rozhodnutí pro polling i aktuální důvod ve webu, bez ladění."""
         with self.lock:
-            if self.grid.status == "paused":
-                return TuneDecision("NONE", None, READ_PAUSED)
-            if self.grid.entry:
-                return TuneDecision("NONE", None, f"v Log4OM2 máš rozepsané spojení s {self.grid.entry}")
+            unavailable = self._grid_tuning_block_reason()
+            if unavailable and (self.grid.status == "paused" or self.grid.entry):
+                return TuneDecision("NONE", None, unavailable)
+            if unavailable is None and self._rig_read_error:
+                unavailable = "Aktuální frekvenci nebo mód přijímače nelze načíst."
             candidates = self.visible_candidates(now)
             current_spot = self.current_cluster_candidate(now)
             current = self.current_rig_state
             if current is not None:
                 current = replace(current, reliability_pct=current_spot.reliability_pct if current_spot else None)
-            unavailable = None
-            if self.grid.status == "error":
-                unavailable = self.grid.error or "Tabulku clusteru Log4OM2 nelze načíst."
-            elif self.grid.status != "ok":
-                unavailable = "Čekám na načtení tabulky clusteru Log4OM2."
             empty_reason = "tabulka clusteru Log4OM2 je prázdná"
             if not candidates and self.grid.candidates:
                 fresh = self._fresh_candidates(self.grid.candidates, now)
@@ -210,6 +248,7 @@ class AppState:
                 unavailable_reason=unavailable,
                 empty_reason=empty_reason,
                 current_spot_missing=current_spot_missing,
+                current_worked=self._current_station_worked(),
             )
 
     def _record_tune_error(self, candidate: Candidate, reason: str) -> None:
@@ -227,6 +266,23 @@ class AppState:
     def run_autotune_cycle(self, now: float | None = None) -> TuneDecision:
         with self.lock:
             evaluated_at = time.time() if now is None else now
+            cfg = self.autotune_engine.cfg
+            if cfg.enabled and not cfg.hold and not self._grid_tuning_block_reason():
+                try:
+                    actual = self.rig.get_status()
+                except (RigctldError, OSError, ValueError) as exc:
+                    logger.warning("Stav přijímače nelze načíst: %s", exc)
+                    self._rig_read_error = True
+                else:
+                    self._rig_read_error = False
+                    actual_mode = normalize_mode(actual.mode)
+                    current = self.current_rig_state
+                    # Hamlib hlásí několik digitálních módů společně jako datový mód.
+                    if current is None or actual.freq_hz != current.freq_hz or not (
+                        actual_mode == current.mode
+                        or (actual_mode == "OTHER_DIGITAL" and current.mode in ("FT8", "FT4", "FT2", "PSK31", "PSK63"))
+                    ):
+                        self.current_rig_state = replace(actual, mode=actual_mode)
             self._sync_current_reliability(self.current_cluster_candidate(evaluated_at))
             decision = self.evaluate_autotune(evaluated_at)
             if decision.action == "TUNE" and decision.candidate is not None:

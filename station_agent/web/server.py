@@ -61,6 +61,8 @@ def _autotune_remaining_seconds(app_state: AppState, now: float, has_current_spo
     state = app_state.current_rig_state
     if not cfg.enabled or cfg.hold or state is None or not has_current_spot:
         return None
+    if not app_state.current_station_matches_filters():
+        return None
     return round(max(0.0, cfg.min_hold_seconds - max(0.0, now - state.tuned_at)), 1)
 
 
@@ -465,6 +467,11 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                         app_state.log4om_filter_enabled = exclude_worked
                         app_state.log4om_verification = None
                     app_state.apply_candidate_filters()
+                    try:
+                        app_state.run_autotune_cycle()
+                    except Exception:
+                        # Filtry jsou uložené, výsledek ladění je dostupný ve stavu.
+                        logger.exception("AUTO TUNE po změně filtrů selhalo")
 
             self._send_json(_build_status(app_state))
 
