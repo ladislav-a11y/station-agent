@@ -8,6 +8,7 @@ import math
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -139,12 +140,38 @@ def parse_grid(payload: str) -> GridSnapshot:
     return GridSnapshot(tuple(newest.values()), status="ok", observed_candidates=tuple(observed), entry=entry)
 
 
+def _rows(snapshot: GridSnapshot) -> int:
+    return len(snapshot.observed_candidates or ()) if snapshot.status == "ok" else 0
+
+
 class Log4OMGridSource:
     name = "log4om"
 
     _start_attempted = False
+    _last_rows = 0
+    retry_delay = 1.5
 
     def fetch(self) -> GridSnapshot:
+        """Log4OM2 občas během překreslení vydá prázdnou nebo neúplnou tabulku.
+
+        Náhlý propad se proto ověří až dvěma dalšími čteními a použije se to
+        nejúplnější; skutečné zmenšení tabulky se po nich přijme.
+        """
+        best = self._read_once()
+        for _ in range(2):
+            if best.status == "paused" or self._last_rows < 5 or _rows(best) >= self._last_rows * 0.7:
+                break
+            time.sleep(self.retry_delay)
+            again = self._read_once()
+            if again.status == "paused":
+                return again
+            if again.status == "ok" and (best.status != "ok" or _rows(again) > _rows(best)):
+                best = again
+        if best.status == "ok":
+            self._last_rows = _rows(best)
+        return best
+
+    def _read_once(self) -> GridSnapshot:
         # po spuštění Station Agentu jednou povolíme i start Log4OM2
         extra = [] if self._start_attempted else ["-StartIfNeeded"]
         self._start_attempted = True
