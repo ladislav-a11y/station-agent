@@ -83,6 +83,14 @@ function status({ bands = ["20m"], modes = ["SSB"], worked = false, hold = false
 }
 
 const initial = status();
+initial.band_opening = {
+  collecting_minutes: 7,
+  bands: [
+    { band: "20m", state: "slabé", current: 2, previous: 0.5, continents: { AS: 1, "?": 1 } },
+    { band: "40m", state: "zavřené", current: 0, previous: 0, continents: {} },
+    { band: "15m", state: "zavřené", current: 0, previous: 0, continents: {} },
+  ],
+};
 const next = status({ bands: ["40m"], modes: ["FT4"] });
 const nextWithWorked = status({ bands: ["40m"], modes: ["FT4"], worked: true });
 const restarted = status({
@@ -108,6 +116,13 @@ async function run() {
   await flush();
   assert.equal(preset.value, "voice");
   assert.equal(byId("at-enabled-control").active, true);
+  const bands = byId("band-opening-body").innerHTML;
+  assert.equal(bands.match(/<tr>/g).length, 2);
+  assert.match(bands, /data-state="slabé"/);
+  assert.match(bands, /sbírám data \(7 min\)/);
+  assert.match(bands, /0,5/);
+  assert.match(bands, /\? 1, AS 1/);
+  assert.match(bands, /40m, 15m/);
 
   const paused = refresh();
   const pauseMessage = "Pracuješ v Log4OM2 – čtení je pozastavené";

@@ -251,6 +251,33 @@ function renderFilterStatus(status) {
   document.getElementById("log4om-filter-group").hidden = !status.log4om_verification.configured;
   renderLog4OMStatus(status);
   renderFilterSelection(status.bands, status.modes, initialize);
+  renderBandOpening(status.band_opening);
+}
+
+function renderBandOpening(activity) {
+  if (!activity) return;
+  const collecting = activity.collecting_minutes == null ? ""
+    : ` <small>sbírám data (${activity.collecting_minutes} min)</small>`;
+  const renderRow = (band, state, current, previous, continents) => `<tr>
+    <th scope="row">${escapeHtml(band)}</th>
+    <td><span class="band-state" data-state="${escapeHtml(state)}">${escapeHtml(state)}</span>${collecting}</td>
+    <td>${current}</td>
+    <td>${previous.toLocaleString("cs-CZ")}</td>
+    <td>${escapeHtml(continents)}</td>
+  </tr>`;
+  const inactive = [];
+  const rows = [];
+  for (const band of activity.bands) {
+    if (band.current === 0 && band.previous === 0) {
+      inactive.push(band.band);
+      continue;
+    }
+    const continents = Object.entries(band.continents).sort()
+      .map(([name, count]) => `${name} ${count}`).join(", ");
+    rows.push(renderRow(band.band, band.state, band.current, band.previous, continents || "—"));
+  }
+  if (inactive.length) rows.push(renderRow(inactive.join(", "), "zavřené", 0, 0, "—"));
+  document.getElementById("band-opening-body").innerHTML = rows.join("");
 }
 
 document.getElementById("filter-preset").addEventListener("change", (event) => {

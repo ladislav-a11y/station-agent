@@ -9,6 +9,7 @@ projekt funguje i bez jakékoli instalace závislostí.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -314,6 +315,34 @@ class PropagationConfig:
 
 
 @dataclass
+class BandOpeningConfig:
+    window_minutes: float = 15
+    previous_windows: int = 2
+    max_read_gap_minutes: float = 10
+    min_reliability: float = 50
+    min_open_stations: int = 5
+    opening_ratio: float = 1.5
+    opening_delta: float = 2
+    min_closing_previous: float = 5
+    closing_ratio: float = 0.5
+
+    def __post_init__(self) -> None:
+        for name in ("previous_windows", "min_open_stations"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"band_opening.{name} musí být kladné celé číslo")
+        for name in ("window_minutes", "max_read_gap_minutes", "min_reliability",
+                     "opening_ratio", "opening_delta", "min_closing_previous", "closing_ratio"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"band_opening.{name} musí být konečné nezáporné číslo")
+        if not self.window_minutes or not self.max_read_gap_minutes or not self.min_closing_previous:
+            raise ValueError("band_opening vyžaduje kladnou délku okna, limit výpadku a minimum pro zavírání")
+        if self.min_reliability > 100 or self.closing_ratio > 1 or self.opening_ratio < 1:
+            raise ValueError("band_opening má neplatnou Reliability nebo poměr změny")
+
+
+@dataclass
 class AppConfig:
     station: StationConfig = field(default_factory=StationConfig)
     rig: RigConfig = field(default_factory=RigConfig)
@@ -327,6 +356,7 @@ class AppConfig:
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     presets: dict[str, FilterPreset] = field(default_factory=lambda: dict(DEFAULT_PRESETS))
     propagation: PropagationConfig = field(default_factory=PropagationConfig)
+    band_opening: BandOpeningConfig = field(default_factory=BandOpeningConfig)
 
 
 def config_from_dict(raw: dict) -> AppConfig:
@@ -436,6 +466,7 @@ def config_from_dict(raw: dict) -> AppConfig:
         database=database,
         presets=presets,
         propagation=propagation,
+        band_opening=BandOpeningConfig(**(raw.get("band_opening") or {})),
     )
 
 

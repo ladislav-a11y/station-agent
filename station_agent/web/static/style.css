@@ -107,7 +107,7 @@ h1 {
 }
 
 /* Desktop: hlavní pracovní seznam (kandidáti) vlevo, rychlé filtry a
-   AUTO TUNE vpravo, podpůrné informace až pod nimi, legenda úplně dole.
+   AUTO TUNE vpravo a podpůrné informace pod nimi.
    Pořadí v DOM odpovídá pořadí pro úzká okna (viz media query níže). */
 .dashboard {
   display: grid;
@@ -116,12 +116,13 @@ h1 {
      výšky kandidátů -- jinak by se výška dlouhé tabulky rozdělila mezi oba
      řádky a AUTO TUNE by "spadl" hluboko pod rychlé filtry s prázdnou
      mezerou. */
-  grid-template-rows: auto 1fr auto auto;
+  grid-template-rows: auto 1fr auto auto auto;
   grid-template-areas:
     "candidates filters"
     "candidates autotune"
     "history history"
-    "legend legend";
+    "legend legend"
+    "band-opening band-opening";
   gap: 1rem;
   max-width: 1800px;
   margin: 0 auto;
@@ -143,6 +144,7 @@ h1 {
 .autotune { grid-area: autotune; min-width: 0; max-width: 100%; }
 .history-panel { grid-area: history; min-width: 0; max-width: 100%; }
 .legend { grid-area: legend; min-width: 0; max-width: 100%; }
+.band-opening { grid-area: band-opening; }
 
 .autotune-status {
   font-weight: 600;
@@ -448,6 +450,30 @@ th, td {
   border-bottom: 1px solid var(--border);
   vertical-align: top;
 }
+
+.band-opening table {
+  min-width: 0;
+  font-size: 0.85rem;
+}
+
+.band-opening th,
+.band-opening td {
+  padding: 0.25rem 0.35rem;
+}
+
+.band-state {
+  display: inline-block;
+  border-radius: 0.25rem;
+  padding: 0.05rem 0.3rem;
+  background: #545d6a;
+  color: #fff;
+  font-weight: 600;
+}
+
+.band-state[data-state="otevírá se"] { background: #126343; }
+.band-state[data-state="otevřené"] { background: #245a88; }
+.band-state[data-state="slabé"] { background: #775300; }
+.band-state[data-state="zavírá se"] { background: #9a332b; }
 
 /* S rostoucím počtem sloupců (Bearing/Rotátor/Vzdálenost zvlášť) by tabulka
    s výchozím table-layout: auto přerostla šířku panelu kandidátů a vylila

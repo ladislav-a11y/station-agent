@@ -44,6 +44,18 @@ modes:
 # Stáří spotů v UTC. Zdrojem je vždy tabulka clusteru běžícího Log4OM2.
 spot_max_age_minutes: 15
 
+# Otevírání pásem z tabulky clusteru Log4OM2.
+band_opening:
+  window_minutes: 15
+  previous_windows: 2
+  max_read_gap_minutes: 10
+  min_reliability: 50
+  min_open_stations: 5
+  opening_ratio: 1.5
+  opening_delta: 2
+  min_closing_previous: 5
+  closing_ratio: 0.5
+
 autotune:
   min_reliability: 60
   enabled: false

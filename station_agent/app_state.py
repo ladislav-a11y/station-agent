@@ -13,6 +13,7 @@ from dataclasses import replace
 
 from station_agent.adapters.log4om_grid import READ_PAUSED, GridSnapshot, Log4OMGridSource
 from station_agent.autotune import AutoTuneEngine, TuneDecision, apply_decision
+from station_agent.band_opening import BandOpeningHistory
 from station_agent.config import AppConfig
 from station_agent.db import Database
 from station_agent.log4om import Log4OMBridge
@@ -44,6 +45,7 @@ class AppState:
         self.rig = rig
         self.source = source
         self.grid = GridSnapshot()
+        self.band_opening = BandOpeningHistory(config.band_opening)
         self.log4om_bridge = log4om_bridge
         self.log4om_checker = log4om_checker
         # Konfigurace zpřístupňuje read-only zdroj; operátor může jeho použití
@@ -72,6 +74,7 @@ class AppState:
             grid = GridSnapshot(status="error", error="Tabulku clusteru Log4OM2 nelze načíst.")
         now = time.time() if now is None else now
         with self.lock:
+            self.band_opening.record(grid, now)
             if grid.status == "paused":
                 if self.grid.status in ("ok", "paused"):
                     grid = replace(grid, candidates=self.grid.candidates, observed_candidates=self.grid.observed_candidates)

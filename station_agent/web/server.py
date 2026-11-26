@@ -14,7 +14,7 @@ import sqlite3
 import sys
 import threading
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -109,6 +109,7 @@ def _build_status(app_state: AppState) -> dict:
             },
             "bands": cfg.bands,
             "modes": cfg.modes,
+            "band_opening": asdict(app_state.band_opening.summarize(now, cfg.modes)),
             "rig_mode": cfg.rig.mode,
             "propagation": {
                 "verified": propagation_verified,
