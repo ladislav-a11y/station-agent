@@ -1,0 +1,126 @@
+# Station Agent - verzovaný příklad konfigurace, runtime ho přímo nenačítá.
+# Zkopíruj ho v kořeni projektu jako ignorovaný config.yaml a uprav. Startovací
+# batch i výchozí CLI start načítají právě tento lokální soubor; jinou cestu lze
+# zvolit pouze explicitním argumentem --config. Přihlašovací a jiné tajné údaje
+# patří výhradně do config.yaml, nikdy do tohoto example souboru.
+# Bezpečnostně kritické výchozí hodnoty
+# (rig.mode: mock, web.host: 127.0.0.1) NEMĚŇ, pokud přesně nevíš, co děláš
+# -- viz AGENTS.md.
+
+rig:
+  # mock = žádné reálné spojení s rádiem (výchozí, bezpečné pro testy/vývoj)
+  # live = reálné TCP spojení na rigctld -- explicitní volba uživatele
+  mode: mock
+  rigctld_host: "127.0.0.1"
+  rigctld_port: 4532
+  model: "IC-7300"
+
+# Povolená pásma pro zobrazení kandidátů a AUTO TUNE.
+bands:
+  - "160m"
+  - "80m"
+  - "60m"
+  - "40m"
+  - "30m"
+  - "20m"
+  - "17m"
+  - "15m"
+  - "12m"
+  - "10m"
+  - "6m"
+
+# Povolené módy pro zobrazení kandidátů a AUTO TUNE.
+modes:
+  - "SSB"
+  - "FT8"
+  - "FT4"
+  - "FT2"
+  - "CW"
+  - "RTTY"
+  - "PSK31"
+  - "PSK63"
+  - "OTHER_DIGITAL"
+
+# Stáří spotů v UTC. Zdrojem je vždy tabulka clusteru běžícího Log4OM2.
+spot_max_age_minutes: 15
+
+# Otevírání pásem z tabulky clusteru Log4OM2.
+band_opening:
+  window_minutes: 15
+  previous_windows: 2
+  max_read_gap_minutes: 10
+  min_reliability: 50
+  min_open_stations: 5
+  opening_ratio: 1.5
+  opening_delta: 2
+  min_closing_previous: 5
+  closing_ratio: 0.5
+
+autotune:
+  min_reliability: 60
+  enabled: false
+  # HOLD: když je true, AUTO TUNE nikdy nepřeladí (ruční pauza operátora).
+  hold: false
+  # Minimální doba (s), po kterou musí rig zůstat na aktuální stanici,
+  # než se vůbec zvažuje přeladění.
+  min_hold_seconds: 120
+  # Minimální zlepšení Reliability proti aktuální stanici v procentních bodech.
+  min_reliability_delta: 8
+
+station:
+  # Volací značka operátora pro volitelný prefill.
+  callsign: null
+
+log4om:
+  # Log4OM2 integrace pouze PŘEDVYPLŇUJE řádek v deníku, nikdy neukládá QSO
+  # automaticky. Payload je implementovaný a otestovaný, odeslání na živou
+  # instanci Log4OM2 je označené jako pending verifikace (viz README).
+  enabled: false
+  host: "127.0.0.1"
+  port: 2333
+  # Diagnostika přes --diagnose-live neodesílá QSO data. U UDP umí ověřit
+  # pouze adresaci a lokální síťovou cestu, nikoli příjem běžící aplikací.
+
+# Samostatný read-only zdroj pro ověření, zda už přesné QSO existuje v tabulce
+# Log. Nezapisuje do databáze ani nemění její schéma. Skutečné údaje patří jen
+# do lokálního ignorovaného config.yaml; prázdné hodnoty použijí Windows login.
+log4om_lookup:
+  enabled: false
+  path: ""
+  username: ""
+  password: ""
+
+web:
+  # MUSÍ zůstat loopback adresa -- server.py to i tvrdě vynucuje v kódu.
+  host: "127.0.0.1"
+  port: 8765
+
+database:
+  path: "station_agent.sqlite3"
+
+propagation:
+  # Hodnoty NOAA SWPC (Kp, SFI a sluneční vítr) pro box Šíření.
+  enabled: true
+  refresh_seconds: 3600
+
+# Pojmenované předvolby filtrů módů/pásem pro rychlý výběr v GUI -- čistě
+# lokální pohodlí, žádný vliv na rig/AUTO TUNE mimo to, co už dělá
+# POST /api/filters. Pokud sekci vynecháš, použijí se vestavěné výchozí
+# předvolby (Vše/Jen SSB/Jen CW/Jen digi).
+presets:
+  all:
+    label: "Vše"
+    bands: ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"]
+    modes: ["SSB", "FT8", "FT4", "FT2", "CW", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"]
+  ssb:
+    label: "Jen SSB"
+    bands: ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"]
+    modes: ["SSB"]
+  cw:
+    label: "Jen CW"
+    bands: ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"]
+    modes: ["CW"]
+  digi:
+    label: "Jen digi"
+    bands: ["160m", "80m", "60m", "40m", "30m", "20m", "17m", "15m", "12m", "10m", "6m"]
+    modes: ["FT8", "FT4", "FT2", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"]
