@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Station Agent -- DX asistent</title>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<header class="app-header" id="app-header">
+  <div class="app-title">
+    <p class="eyebrow">DX asistent</p>
+    <h1>Station Agent</h1>
+  </div>
+  <div class="live-status" aria-label="Živý stav stanice">
+    <div class="status-card status-card-primary">
+      <span class="status-label">Naladěná stanice</span>
+      <div id="rig-status" class="rig-status">načítám stav riggu...</div>
+    </div>
+    <div class="status-card">
+      <span class="status-label">AUTO TUNE</span>
+      <div id="autotune-status" class="autotune-status">načítám...</div>
+    </div>
+    <div class="status-card">
+      <span class="status-label">Zdroje</span>
+      <details class="sources-detail">
+        <summary id="sources-summary">načítám...</summary>
+        <div id="sources-status" class="sources-status"></div>
+      </details>
+    </div>
+    <div class="status-card status-card-compact">
+      <span class="status-label">Šíření</span>
+      <div id="propagation-status" class="propagation-status">Kp: načítám...</div>
+    </div>
+    <div class="status-card">
+      <span class="status-label">Kontrola historie Log4OM2</span>
+      <div id="log4om-status" class="sources-status">inicializace...</div>
+    </div>
+  </div>
+  <button type="button" id="shutdown-button" class="shutdown-button">Ukončit</button>
+</header>
+
+<main class="dashboard">
+<section class="panel candidates-panel">
+  <h2>Kandidáti</h2>
+  <div id="tune-result" class="tune-result" role="status"></div>
+  <table id="candidates-table">
+    <thead>
+      <tr>
+        <th scope="col">Ladění</th>
+        <th title="Volací značka stanice">Callsign</th>
+        <th title="Země/DXCC entity (kontinent v závorce)">DXCC / země</th>
+        <th title="Pracovní frekvence v MHz">Frekvence</th>
+        <th title="Druh modulace (SSB, FT8, atd.)">Mód</th>
+        <th title="Jak stará jsou data o stanici">Čerstvost</th>
+        <th aria-sort="descending"><button type="button" id="reliability-sort" title="Přepnout pořadí podle Reliability">Reliability<span aria-hidden="true"></span></button></th>
+        <th title="Krátká cesta (SP) z Log4OM2">Bearing</th>
+        <th title="Přepočet SP do rozsahu 90–270°">Rotátor</th>
+        <th>Reporter</th>
+      </tr>
+    </thead>
+    <tbody id="candidates-body"></tbody>
+  </table>
+</section>
+
+<section class="panel filters">
+  <h2>Rychlé filtry</h2>
+  <div class="filter-group">
+    <label class="filter-label" for="filter-preset">Předvolba:</label>
+    <select id="filter-preset"><option value="">Vlastní</option></select>
+  </div>
+  <div id="filter-summary" class="filter-summary">Zobrazeno 0 z 0 kandidátů.</div>
+  <div id="filter-result" class="tune-result tune-error" role="alert"></div>
+  <div class="filter-group" id="log4om-filter-group" hidden>
+    <span class="filter-label">Historie:</span>
+    <label>
+      <input type="checkbox" id="exclude-worked-qsos" />
+      Skrýt přesná QSO potvrzená v Log4OM2
+    </label>
+  </div>
+  <details class="advanced-filters">
+    <summary>Pokročilé filtry</summary>
+    <div class="filter-group">
+      <span class="filter-label">Módy:</span>
+      <span id="mode-filters"></span>
+    </div>
+    <div class="filter-group">
+      <span class="filter-label">Pásma:</span>
+      <span id="band-filters"></span>
+    </div>
+  </details>
+</section>
+
+<section class="panel autotune">
+  <h2>AUTO TUNE</h2>
+  <span id="at-hold-countdown" class="hold-countdown"></span>
+  <div class="autotune-mode-box" aria-label="Režim automatického ladění">
+    <span class="autotune-mode-label">Režim:</span>
+    <div class="autotune-mode-controls">
+      <div class="autotune-mode-control" id="at-enabled-control">
+        <span class="autotune-mode-name">AUTO TUNE</span>
+        <button type="button" id="at-enabled-ok" title="Automaticky ladí nejlepší dostupnou stanici">Zapnout AUTO TUNE</button>
+      </div>
+      <div class="autotune-mode-control" id="at-hold-control">
+        <span class="autotune-mode-name">HOLD</span>
+        <button type="button" id="at-hold-ok" title="Podrží rádio na aktuální stanici bez automatického ladění">Zapnout HOLD</button>
+      </div>
+    </div>
+  </div>
+  <div id="autotune-decision" class="decision"></div>
+  <details class="autotune-settings">
+    <summary>Nastavení ladění</summary>
+    <form id="autotune-form">
+      <label title="Minimální Reliability kandidáta pro AUTO TUNE">Min. Reliability (%): <input type="number" id="at-min-reliability" min="0" max="100" style="width:5em" /></label>
+      <label title="Jak dlouho se bude rádio držet na stanici po naladění">Min. doba držení (s): <input type="number" id="at-min-hold" min="0" style="width:6em" /></label>
+      <label title="Minimální zlepšení Reliability nutné pro přeladění na novou stanici">Min. zlepšení Reliability (p. b.): <input type="number" id="at-min-delta" min="0" style="width:5em" /></label>
+    </form>
+  </details>
+  <p class="safety-note">
+    AUTO TUNE smí měnit pouze frekvenci a mód přes Hamlib/rigctld. Nikdy
+    nezapíná vysílání (klíčování transmitteru) a nikdy neovládá anténní rotátor.
+  </p>
+</section>
+
+<section class="panel history-panel">
+  <h2>Historie QSO</h2>
+  <button type="button" id="qso-button" disabled title="Neukládá QSO do Log4OM2">Zapsat do místní historie</button>
+  <p class="hint" id="qso-target">Nalaď stanici z tabulky.</p>
+  <div id="qso-result" class="tune-result" role="status"></div>
+  <div id="qso-history" class="event-list">Historie je prázdná.</div>
+</section>
+
+<details class="panel legend">
+  <summary>Nápověda k barvám a stavům</summary>
+  <strong style="font-size: 0.9rem">Stav zdroje:</strong>
+  <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 0.4rem;">
+    <span class="legend-item"><span class="legend-dot legend-dot-ok"></span> ● V pořádku - zdroj funguje</span>
+    <span class="legend-item"><span class="legend-dot legend-dot-pending"></span> ◌ Inicializuji - první spuštění</span>
+    <span class="legend-item"><span class="legend-dot legend-dot-error"></span> ! Vyžaduje pozornost - zdroj selhává</span>
+  </div>
+</details>
+<section class="panel band-opening" aria-labelledby="band-opening-title">
+  <h2 id="band-opening-title">Otevírání pásem</h2>
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">Pásmo</th>
+        <th scope="col">Stav</th>
+        <th scope="col">Stanic teď</th>
+        <th scope="col">Předtím</th>
+        <th scope="col">Světadíly</th>
+      </tr>
+    </thead>
+    <tbody id="band-opening-body"></tbody>
+  </table>
+</section>
+</main>
+
+<script src="/autotune_controls.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
