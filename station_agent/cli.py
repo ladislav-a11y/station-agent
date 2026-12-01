@@ -8,17 +8,10 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from station_agent.adapters.dx_cluster import DXClusterAdapter, RECOMMENDED_PROVIDERS
-from station_agent.adapters.mock import MockAdapter
-from station_agent.adapters.pskreporter import PSKReporterAdapter
-from station_agent.adapters.qrz import QRZClient
-from station_agent.adapters.rbn import RBNAdapter
-from station_agent.adapters.telnet_source import DEFAULT_RECONNECT_STABLE_SECONDS
-from station_agent.aggregator import Aggregator
+from station_agent.adapters.log4om_grid import Log4OMGridSource
 from station_agent.app_state import AppState, PollingLoop
 from station_agent.bandplan import SUPPORTED_BANDS
 from station_agent.config import AppConfig, load_config
-from station_agent.country_lookup import CountryLookup
 from station_agent.db import Database
 from station_agent.diagnostics import run_live_diagnostics
 from station_agent.log4om import Log4OMBridge
@@ -29,51 +22,11 @@ from station_agent.web.server import create_server
 
 logger = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROJECT_ROOT = (
+    Path(sys.executable).resolve().parent if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent.parent
+)
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
-
-
-def build_sources(config: AppConfig) -> list:
-    sources = []
-    if config.sources.get("mock", None) is None or config.sources["mock"].enabled:
-        sources.append(MockAdapter())
-    # Libovolný počet pojmenovaných cluster uzlů může běžet nezávisle. Přesný
-    # název se zachová i ve Spot.source, aby agregace neslila dva poskytovatele
-    # do jediné evidence.
-    for source_name, dxc in config.sources.items():
-        if (source_name == "dx_cluster" or source_name.startswith("dx_cluster_")) and dxc.enabled:
-            default_host, default_port = RECOMMENDED_PROVIDERS.get(
-                source_name,
-                (DXClusterAdapter.DEFAULT_HOST, DXClusterAdapter.DEFAULT_PORT),
-            )
-            sources.append(DXClusterAdapter(
-                host=dxc.options.get("host", default_host),
-                port=int(dxc.options.get("port", default_port)),
-                callsign=dxc.options.get("callsign", config.station.callsign),
-                source_name=source_name,
-                reconnect_stable_seconds=float(
-                    dxc.options.get("reconnect_stable_seconds", DEFAULT_RECONNECT_STABLE_SECONDS)
-                ),
-            ))
-    rbn = config.sources.get("rbn")
-    if rbn and rbn.enabled:
-        sources.append(
-            RBNAdapter(
-                host=rbn.options.get("host", RBNAdapter.DEFAULT_HOST),
-                port=int(rbn.options.get("port", RBNAdapter.DEFAULT_PORT)),
-                callsign=rbn.options.get("callsign", config.station.callsign),
-                reconnect_stable_seconds=float(
-                    rbn.options.get("reconnect_stable_seconds", DEFAULT_RECONNECT_STABLE_SECONDS)
-                ),
-            )
-        )
-    pskr = config.sources.get("pskreporter")
-    if pskr and pskr.enabled:
-        options = dict(pskr.options)
-        query_url = options.pop("query_url", None) or "https://retrieve.pskreporter.info/query"
-        timeout_s = float(options.pop("timeout_s", 15.0))
-        sources.append(PSKReporterAdapter(query_url=query_url, params=options, timeout_s=timeout_s))
-    return sources
 
 
 def build_app_state(config: AppConfig) -> AppState:
@@ -112,69 +65,10 @@ def build_app_state(config: AppConfig) -> AppState:
             config.autotune.enabled = bool(saved_autotune["enabled"])
             config.autotune.hold = bool(saved_autotune["hold"])
             config.autotune.min_hold_seconds = float(saved_autotune["min_hold_seconds"])
-            config.autotune.min_score_delta = float(saved_autotune["min_score_delta"])
-            config.scoring.min_score = int(saved_autotune["min_score"])
+            config.autotune.min_reliability_delta = float(saved_autotune["min_reliability_delta"])
+            config.autotune.min_reliability = int(saved_autotune["min_reliability"])
         rig = create_rig_control(config.rig)
-        try:
-            qth_latlon = config.station.get_latlon()
-        except ValueError as exc:
-            logger.error("QTH má neplatné souřadnice, bearing nebude dostupný: %s", exc)
-            qth_latlon = None
-        if qth_latlon is None:
-            logger.info("QTH souřadnice nejsou zadané, bearing nebude dostupný")
-
-        dxcc_fallback = None
-        if config.qrz.enabled:
-            # config.py::QRZConfig.__post_init__ uz vynutilo, ze username/password
-            # jsou vyplnene, pokud je enabled true -- viz AGENTS.md pravidlo 6
-            # (zadne volani externi sluzby bez explicitni volby uzivatele).
-            dxcc_fallback = QRZClient(
-                username=config.qrz.username,
-                password=config.qrz.password,
-                base_url=config.qrz.base_url,
-                timeout_s=config.qrz.timeout_s,
-                cache_ttl_seconds=config.qrz.cache_ttl_seconds,
-            ).lookup
-
-        country_lookup = CountryLookup(network_fallback=dxcc_fallback)
-        aggregator = Aggregator(
-            build_sources(config),
-            db,
-            config.scoring,
-            qth_latlon=qth_latlon,
-            source_poll_interval_seconds=config.polling.source_interval_seconds,
-            source_backoff_max_seconds=config.polling.source_backoff_max_seconds,
-            dxcc_lookup=country_lookup.lookup,
-        )
-    except TypeError as exc:
-        # sources.*.options je volný dict (SourceConfig.options), na rozdíl
-        # od ostatních polí ho load_config nekonvertuje ani nevaliduje --
-        # build_sources() níže volá int(...)/float(...) přímo na hodnotách
-        # z configu (např. sources.dx_cluster.options.port). Explicitně
-        # prázdné "port:" v config.yaml se z YAML naparsuje jako None
-        # (klíč existuje, hodnota None -- na rozdíl od úplně chybějícího
-        # klíče), takže int(None) vyhazuje TypeError, ne ValueError. Bez
-        # tohoto převodu by to cli.py::main() (odchytává jen
-        # FileNotFoundError/ValueError) nezachytilo a spadlo by na
-        # nezachyceném tracebacku stejně jako dřív ostatní neplatné hodnoty
-        # v config.yaml -- stejná třída chyby jako
-        # config.py::load_config, jen v jiném, pozdějším kroku startu
-        # (viz DIAGNOSIS_P5.md).
-        db.close()
-        if rig is not None:
-            rig.close()
-        raise ValueError(
-            f"Konfigurace živého zdroje (sources.*.options v config.yaml) obsahuje "
-            f"prázdnou nebo neplatnou hodnotu: {exc}. Zkontroluj, že za každým ':' "
-            "u číselných políček (např. port, timeout_s) je vyplněná hodnota, nebo "
-            "řádek úplně smaž, ať se použije výchozí hodnota."
-        ) from exc
     except Exception:
-        # Selhani kdekoli mezi otevrenim DB a sestavenim aggregatoru (napr.
-        # neplatna hodnota v sources.*.options, viz build_sources) nesmi
-        # nechat otevrene sqlite spojeni/rig handle -- volajici (cli.main)
-        # v tomto pripade koncí exit kodem 1 bez app_state, ktery by je jinak
-        # v normalnim behu zaviral (viz DIAGNOSIS_P5.md).
         db.close()
         if rig is not None:
             rig.close()
@@ -197,7 +91,7 @@ def build_app_state(config: AppConfig) -> AppState:
         config,
         db,
         rig,
-        aggregator,
+        Log4OMGridSource(),
         log4om_bridge=log4om_bridge,
         log4om_checker=(
             Log4OMQSOChecker(
@@ -283,15 +177,15 @@ def main(argv: list[str] | None = None) -> int:
         "--clear-database",
         action="store_true",
         help=(
-            "vyčistí obsah databáze (spoty, AUTO TUNE log, band-opening a QSO "
-            "historii a další provozní záznamy), zachová soubor, schéma i "
+            "vyčistí historii ladění, místní historii QSO a nastavení GUI, "
+            "zachová soubor, schéma i "
             "config.yaml, a skončí bez spuštění agenta"
         ),
     )
     parser.add_argument(
         "--diagnose-live",
         action="store_true",
-        help="ověří přístup k databázi a povoleným Log4OM2/Cluster endpointům a skončí",
+        help="ověří přístup k databázi a nastavenému UDP endpointu Log4OM2 a skončí",
     )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args(argv)
@@ -326,12 +220,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if all(result.ok for result in results) else 1
 
     try:
-        # build_app_state patří do vlastního try -- i validní config.yaml
-        # může mít hodnotu, která se ověří/zkonvertuje až tady (např.
-        # sources.dx_cluster.options.port jako netextové číslo se na int()
-        # převádí až v build_sources(), ne při load_config()). Bez toho by
-        # main() spadl na nezachyceném ValueError stejně jako dřív na
-        # chybějícím/neplatném config.yaml (viz DIAGNOSIS_P5.md).
         app_state = build_app_state(config)
     except FileNotFoundError as exc:
         logger.error(str(exc))
@@ -341,48 +229,18 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        # Vyčištění databáze musí proběhnout při každém startu, ještě před
-        # prvním načtením dat (refresh_candidates níže volá
-        # aggregator.poll_once/build_candidates) -- jinak by se nová relace
-        # mohla rozhodovat nad daty z předchozího běhu. clear_all_data()
-        # (viz db.py) při selhání vyhodí RuntimeError a nikdy neponechá
-        # částečně vyčištěný/neověřený stav -- takový stav se proto nesmí
-        # použít k dalšímu běhu, Station Agent musí skončit chybou stejně
-        # jako u ostatních kroků startu níže.
-        app_state.db.clear_all_data()
+        app_state.db.clear_runtime_data()
     except RuntimeError as exc:
         logger.error(
             "Vyčištění databáze při startu selhalo, Station Agent se nespustí "
             "s neověřeným stavem databáze: %s",
             exc,
         )
-        app_state.aggregator.close()
-        app_state.db.close()
-        app_state.rig.close()
-        return 1
-
-    try:
-        # Počáteční naplnění kandidátů běží synchronně před spuštěním web
-        # serveru (viz refresh_candidates -- volá aggregator.poll_once,
-        # DB purge i build_candidates/scoring). Dřív běželo úplně mimo
-        # try/except v main() -- selhání kdekoli v tomto řetězci (např.
-        # neočekávaná hodnota z scoring/propagation) by spadlo na
-        # nezachyceném tracebacku přesto, že load_config() i
-        # build_app_state() proběhly v pořádku, stejná třída "Station
-        # Agent nejde spustit" jako ostatní opravy v DIAGNOSIS_P5.md.
-        app_state.refresh_candidates()
-    except Exception as exc:
-        logger.error(
-            "Počáteční načtení kandidátů selhalo, Station Agent se nespustí: %s",
-            exc,
-        )
-        app_state.aggregator.close()
         app_state.db.close()
         app_state.rig.close()
         return 1
 
     loop = PollingLoop(app_state, interval_seconds=args.poll_interval)
-    loop.start()
 
     try:
         server = create_server(app_state, loop)
@@ -409,7 +267,6 @@ def main(argv: list[str] | None = None) -> int:
             exc,
         )
         loop.stop()
-        app_state.aggregator.close()
         app_state.db.close()
         app_state.rig.close()
         return 1
@@ -420,15 +277,19 @@ def main(argv: list[str] | None = None) -> int:
         config.rig.mode,
     )
     try:
+        loop.start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        loop.stop()
-        server.shutdown()
-        app_state.aggregator.close()
-        app_state.db.close()
-        app_state.rig.close()
+        server.server_close()
+        shutdown_thread = getattr(server, "shutdown_thread", None)
+        if shutdown_thread is not None:
+            shutdown_thread.join()
+        else:
+            loop.stop()
+            app_state.db.close()
+            app_state.rig.close()
     return 0
 
 

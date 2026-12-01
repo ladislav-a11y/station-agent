@@ -10,11 +10,14 @@
     const holdButton = options.document.getElementById("at-hold-ok");
 
     autoTuneButton.addEventListener("click", function () {
-      options.clearCandidateSelection();
       options.updateAutotune({ enabled: true, hold: false });
     });
     holdButton.addEventListener("click", function () {
-      options.updateAutotune({ enabled: false, hold: true });
+      if (options.isHoldActive()) {
+        options.updateAutotune({ hold: false });
+      } else {
+        options.updateAutotune({ enabled: false, hold: true });
+      }
     });
   }
 

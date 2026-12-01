@@ -110,6 +110,14 @@ class RigctldClientTests(unittest.TestCase):
         self.client.set_mode("CW")
         self.assertEqual(self.server.mode, "CW")
 
+    def test_explicit_sidebands_are_sent_without_frequency_inference(self):
+        for sideband, frequency in (("LSB", 14_195_000), ("USB", 7_150_000)):
+            with self.subTest(sideband=sideband):
+                self.client.set_frequency(frequency)
+                self.client.set_mode(sideband)
+                self.assertEqual(self.server.mode, sideband)
+                self.assertEqual(self.client.get_mode(), "SSB")
+
     def test_set_frequency_error_raises(self):
         self.server.fail_next = True
         with self.assertRaises(RigctldError):

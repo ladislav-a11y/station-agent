@@ -6,7 +6,7 @@ paketu (``send_prefill``) je funkční kód nad stdlib socketem (testovaný
 proti lokálnímu UDP listeneru v tests/test_log4om.py), ale formát je
 navržený podle veřejně známého "click to tune" broadcast stylu (kompatibilní
 s N1MM-style spot packetem, který Log4OM2 umí přijímat) a NEBYL ověřen proti
-běžící instanci Log4OM2 -- viz README.md "Stav externích zdrojů". Endpoint
+běžící instanci Log4OM2 -- viz README.md "Přehled adaptérů". Endpoint
 je v configu defaultně ``enabled: false``.
 
 Tento modul záměrně NEOBSAHUJE žádnou funkci, která by QSO ukládala nebo
@@ -30,9 +30,8 @@ def build_prefill_fields(candidate: Candidate, station_callsign: str | None = No
         "frequency_mhz": f"{candidate.freq_hz / 1_000_000:.6f}",
         "band": candidate.band,
         "mode": candidate.mode,
-        "dxcc": candidate.dxcc.name if candidate.dxcc else "",
+        "dxcc": candidate.country or "",
         "bearing_deg": f"{candidate.bearing_deg:.0f}" if candidate.bearing_deg is not None else "",
-        "distance_km": f"{candidate.distance_km:.0f}" if candidate.distance_km is not None else "",
     }
     if station_callsign:
         fields["operator_call"] = station_callsign

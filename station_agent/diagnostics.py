@@ -39,16 +39,6 @@ def check_database(path: str) -> DiagnosticResult:
     return DiagnosticResult("database", True, f"SQLite je dostupná a integrita je v pořádku: {path}")
 
 
-def check_tcp_endpoint(component: str, host: str, port: int, timeout: float = 5.0) -> DiagnosticResult:
-    """Ověří navázání TCP spojení a ihned je korektně zavře."""
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            pass
-    except OSError as exc:
-        return DiagnosticResult(component, False, f"TCP {host}:{port} není dostupné: {exc}")
-    return DiagnosticResult(component, True, f"TCP {host}:{port} přijalo spojení")
-
-
 def check_log4om_endpoint(host: str, port: int) -> DiagnosticResult:
     """Ověří adresaci UDP endpointu bez odeslání prefill dat.
 
@@ -64,36 +54,21 @@ def check_log4om_endpoint(host: str, port: int) -> DiagnosticResult:
             sock.connect(address)
             local_address = sock.getsockname()
     except OSError as exc:
-        return DiagnosticResult("log4om", False, f"UDP endpoint {host}:{port} nelze připravit: {exc}")
+        return DiagnosticResult("log4om_prefill", False, f"UDP endpoint {host}:{port} nelze připravit: {exc}")
     return DiagnosticResult(
-        "log4om",
+        "log4om_prefill",
         True,
         f"UDP cesta {local_address[0]} -> {host}:{port} je připravená; příjem aplikací nelze přes UDP potvrdit",
         verified=False,
     )
 
 
-def run_live_diagnostics(config: AppConfig, timeout: float = 5.0) -> list[DiagnosticResult]:
-    """Vrátí výsledky pro DB, Log4OM2 a všechny povolené Cluster zdroje."""
+def run_live_diagnostics(config: AppConfig) -> list[DiagnosticResult]:
+    """Vrátí výsledky pro databázi a konfiguraci prefillu Log4OM2."""
     results = [check_database(config.database.path)]
     if config.log4om.enabled:
         results.append(check_log4om_endpoint(config.log4om.host, config.log4om.port))
     else:
-        results.append(DiagnosticResult("log4om", True, "integrace je v configu vypnutá", verified=False))
+        results.append(DiagnosticResult("log4om_prefill", True, "integrace je v configu vypnutá", verified=False))
 
-    enabled_clusters = 0
-    for name, source in config.sources.items():
-        if not (name == "dx_cluster" or name.startswith("dx_cluster_")) or not source.enabled:
-            continue
-        enabled_clusters += 1
-        from station_agent.adapters.dx_cluster import DXClusterAdapter, RECOMMENDED_PROVIDERS
-
-        default_host, default_port = RECOMMENDED_PROVIDERS.get(
-            name, (DXClusterAdapter.DEFAULT_HOST, DXClusterAdapter.DEFAULT_PORT)
-        )
-        host = str(source.options.get("host", default_host))
-        port = int(source.options.get("port", default_port))
-        results.append(check_tcp_endpoint(name, host, port, timeout=timeout))
-    if not enabled_clusters:
-        results.append(DiagnosticResult("dx_cluster", True, "žádný Cluster zdroj není povolený", verified=False))
     return results

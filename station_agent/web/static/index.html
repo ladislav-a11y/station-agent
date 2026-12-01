@@ -15,7 +15,6 @@
   <div class="live-status" aria-label="Živý stav stanice">
     <div class="status-card status-card-primary">
       <span class="status-label">Naladěná stanice</span>
-      <div id="selected-score-status" class="selected-score-status" hidden></div>
       <div id="rig-status" class="rig-status">načítám stav riggu...</div>
     </div>
     <div class="status-card">
@@ -44,30 +43,20 @@
 <main class="dashboard">
 <section class="panel candidates-panel">
   <h2>Kandidáti</h2>
-  <p class="hint">Klikni na řádek pro výběr kandidáta. Rozpad skóre otevřeš tlačítkem <em>Důvody skóre</em> v řádku. Teoretický index spojení 0–100 vychází jen z hodinových podmínek pásma a přibližné vzdálenosti; není to procentní pravděpodobnost QSO. Bez čerstvých údajů ukazuje „?“. Priorita dál řídí AUTO TUNE.</p>
-  <div class="selection-bar">
-    <span id="tune-selected" class="tune-selected">Vybraný kandidát: žádný</span>
-    <div class="tune-controls">
-      <button type="button" id="tune-button" disabled>Naladit přijímač</button>
-      <button type="button" id="qso-button" class="secondary-button" disabled title="Neukládá QSO do Log4OM2">Zapsat do místní historie</button>
-      <span class="secondary-note">neukládá QSO do Log4OM2</span>
-    </div>
-  </div>
-  <div id="tune-result" class="tune-result"></div>
+  <div id="tune-result" class="tune-result" role="status"></div>
   <table id="candidates-table">
     <thead>
       <tr>
+        <th scope="col">Ladění</th>
         <th title="Volací značka stanice">Callsign</th>
         <th title="Země/DXCC entity (kontinent v závorce)">DXCC / země</th>
         <th title="Pracovní frekvence v MHz">Frekvence</th>
         <th title="Druh modulace (SSB, FT8, atd.)">Mód</th>
         <th title="Jak stará jsou data o stanici">Čerstvost</th>
-        <th title="Zdroje, které kandidáta nahlásily (plný seznam v tooltipu buňky)">Zdroje</th>
-        <th title="Priorita pro AUTO TUNE; není pravděpodobnost spojení">Priorita / spojení</th>
-        <th title="Skutečný geografický azimut od vašeho QTH">Bearing</th>
-        <th title="Nastavení vašeho rotátoru; používá pouze rozsah 90-270°">Rotátor</th>
-        <th title="Vzdálenost od vašeho QTH">Vzdálenost</th>
-        <th title="Rozpad skóre a Log4OM2 reliabilita spotu">Detail</th>
+        <th aria-sort="descending"><button type="button" id="reliability-sort" title="Přepnout pořadí podle Reliability">Reliability<span aria-hidden="true"></span></button></th>
+        <th title="Krátká cesta (SP) z Log4OM2">Bearing</th>
+        <th title="Přepočet SP do rozsahu 90–270°">Rotátor</th>
+        <th>Reporter</th>
       </tr>
     </thead>
     <tbody id="candidates-body"></tbody>
@@ -81,7 +70,8 @@
     <select id="filter-preset"><option value="">Vlastní</option></select>
   </div>
   <div id="filter-summary" class="filter-summary">Zobrazeno 0 z 0 kandidátů.</div>
-  <div class="filter-group" id="log4om-filter-group">
+  <div id="filter-result" class="tune-result tune-error" role="alert"></div>
+  <div class="filter-group" id="log4om-filter-group" hidden>
     <span class="filter-label">Historie:</span>
     <label>
       <input type="checkbox" id="exclude-worked-qsos" />
@@ -121,9 +111,9 @@
   <details class="autotune-settings">
     <summary>Nastavení ladění</summary>
     <form id="autotune-form">
-      <label title="Minimální skóre kandidáta pro přeladění">Min. skóre: <input type="number" id="at-min-score" min="0" max="100" style="width:5em" /></label>
+      <label title="Minimální Reliability kandidáta pro AUTO TUNE">Min. Reliability (%): <input type="number" id="at-min-reliability" min="0" max="100" style="width:5em" /></label>
       <label title="Jak dlouho se bude rádio držet na stanici po naladění">Min. doba držení (s): <input type="number" id="at-min-hold" min="0" style="width:6em" /></label>
-      <label title="Minimální rozdíl skóre nutný pro přeladění na novou stanici">Min. rozdíl skóre: <input type="number" id="at-min-delta" min="0" style="width:5em" /></label>
+      <label title="Minimální zlepšení Reliability nutné pro přeladění na novou stanici">Min. zlepšení Reliability (p. b.): <input type="number" id="at-min-delta" min="0" style="width:5em" /></label>
     </form>
   </details>
   <p class="safety-note">
@@ -132,25 +122,11 @@
   </p>
 </section>
 
-<section class="panel propagation-panel" aria-labelledby="propagation-heading">
-  <h2 id="propagation-heading">Propagace</h2>
-  <div id="propagation-summary" class="propagation-summary">Načítám data Kp a SFI…</div>
-  <details class="propagation-outlook">
-    <summary>Zobrazit výhled pásem</summary>
-    <p class="hint">Nižší Kp = lepší šíření, vyšší SFI = lepší podmínky pro vyšší pásma.</p>
-    <div id="propagation-bands" class="propagation-bands"></div>
-    <div id="propagation-detail" class="propagation-detail"></div>
-  </details>
-</section>
-
-<section class="panel notifications-panel">
-  <h2>Band-opening notifikace</h2>
-  <div id="notifications" class="event-list">Žádné notifikace.</div>
-</section>
-
 <section class="panel history-panel">
   <h2>Historie QSO</h2>
-  <p class="hint">Záznam vznikne pouze po explicitním stisku tlačítka; Log4OM2 tím není potvrzen ani uložen.</p>
+  <button type="button" id="qso-button" disabled title="Neukládá QSO do Log4OM2">Zapsat do místní historie</button>
+  <p class="hint" id="qso-target">Nalaď stanici z tabulky.</p>
+  <div id="qso-result" class="tune-result" role="status"></div>
   <div id="qso-history" class="event-list">Historie je prázdná.</div>
 </section>
 
@@ -160,20 +136,27 @@
   <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 0.4rem;">
     <span class="legend-item"><span class="legend-dot legend-dot-ok"></span> ● V pořádku - zdroj funguje</span>
     <span class="legend-item"><span class="legend-dot legend-dot-pending"></span> ◌ Inicializuji - první spuštění</span>
-    <span class="legend-item"><span class="legend-dot legend-dot-backoff"></span> ◐ Opakuji za … - dočasné čekání</span>
     <span class="legend-item"><span class="legend-dot legend-dot-error"></span> ! Vyžaduje pozornost - zdroj selhává</span>
   </div>
-  <strong style="font-size: 0.9rem; display: block; margin-top: 0.4rem">Skóre kandidáta:</strong>
-  <div style="display: flex; flex-wrap: wrap; gap: 1rem; margin-top: 0.4rem;">
-    <span class="legend-item"><span class="legend-dot legend-dot-ok"></span> 70-100 - vysoké</span>
-    <span class="legend-item"><span class="legend-dot legend-dot-backoff"></span> 40-69 - střední</span>
-    <span class="legend-item"><span class="legend-dot legend-dot-error"></span> 0-39 - nízké</span>
-  </div>
 </details>
+<section class="panel band-opening" aria-labelledby="band-opening-title">
+  <h2 id="band-opening-title">Otevírání pásem</h2>
+  <table>
+    <thead>
+      <tr>
+        <th scope="col">Pásmo</th>
+        <th scope="col">Stav</th>
+        <th scope="col">Stanic teď</th>
+        <th scope="col">Předtím</th>
+        <th scope="col">Světadíly</th>
+      </tr>
+    </thead>
+    <tbody id="band-opening-body"></tbody>
+  </table>
+</section>
 </main>
 
 <script src="/autotune_controls.js"></script>
-<script src="/selected_score.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>
