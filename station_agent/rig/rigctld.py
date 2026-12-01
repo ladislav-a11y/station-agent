@@ -2,11 +2,8 @@
 
 Implementuje výhradně čtení/nastavení frekvence a módu -- žádný jiný
 příkaz (a tedy ani zapnutí vysílání) není a nesmí být implementován, viz
-AGENTS.md pravidlo 1. Protokol rigctld je stabilní a dobře zdokumentovaný,
-takže je (na rozdíl od DX Cluster/RBN/PSKReporter, viz adapters/) plně
-implementovaný -- otestovaný proti lokálnímu fake TCP serveru v
-tests/test_rig_rigctld.py, protože reálný rigctld/IC-7300 nejde v CI mít
-k dispozici.
+AGENTS.md pravidlo 1. Komunikaci testuje lokální simulátor rigctld
+v tests/test_rig_rigctld.py.
 """
 
 from __future__ import annotations
@@ -21,10 +18,12 @@ from station_agent.rig.base import RigControl
 # provozují v datovém USB módu (PKTUSB) -- operátor si toto mapování může
 # v budoucnu zpřístupnit v configu, pokud potřebuje jinak.
 _TO_RIGCTLD_MODE = {
-    "SSB": "USB",
+    "USB": "USB",
+    "LSB": "LSB",
     "CW": "CW",
     "RTTY": "RTTY",
     "FT8": "PKTUSB",
+    "FT2": "PKTUSB",
     "FT4": "PKTUSB",
     "PSK31": "PKTUSB",
     "PSK63": "PKTUSB",

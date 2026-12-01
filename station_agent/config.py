@@ -9,6 +9,7 @@ projekt funguje i bez jakékoli instalace závislostí.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,37 +20,6 @@ from station_agent.modes import SUPPORTED_MODES
 from station_agent.bandplan import SUPPORTED_BANDS
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-
-# Jediný zdroj pravdy pro výchozí váhy scoringu -- scoring.py si je odsud
-# re-exportuje jako DEFAULT_WEIGHTS, aby nebyly duplikované na dvou místech
-# a nerozjížděly se při rozšiřování o nové faktory. Součet musí dát 100 --
-# viz tests/test_scoring.py::test_weights_sum_to_100.
-#
-# propagation musí zůstat dominantním faktorem vůči reliability: bez
-# otevřeného pásma/dobré propagace se stanice fyzicky nedá slyšet, takže
-# vysoký počet nezávislých spotterů to nesmí vykompenzovat. reliability je
-# navíc shora omezena už na RELIABLE_SPOTTER_COUNT spotterů (viz
-# scoring.py), takže víc spotterů nad tento práh skóre dál nezvedá -- proto
-# může mít nízkou váhu, aniž by to reálnou evidenci znehodnotilo. Váhy
-# jsou ale jen výchozí nastavení; dominance propagace samotná je zaručena
-# strukturálně hearability gate ve scoring.py (sources/reliability násobeny
-# podílem otevření pásma), takže platí i pro uživatelem přepsané váhy. Viz
-# tests/test_scoring.py::PropagationDominanceTests a DATA_CONTRACT.md sekce 3.
-DEFAULT_SCORING_WEIGHTS: dict[str, float] = {
-    "freshness": 15,
-    "sources": 15,
-    "needed_dxcc": 25,
-    "signal": 10,
-    "reliability": 3,
-    "propagation": 22,
-    "path_dx": 10,
-}
-
-
-# ---------------------------------------------------------------------------
-# Minimální vestavěný YAML parser (fallback, když není PyYAML)
-# ---------------------------------------------------------------------------
-
 
 def _strip_comment(line: str) -> str:
     in_single = in_double = False
@@ -231,24 +201,12 @@ class RigConfig:
 
 
 @dataclass
-class ScoringConfig:
-    min_score: int = 60
-    spot_max_age_minutes: float = 15.0
-    weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_SCORING_WEIGHTS))
-
-
-@dataclass
 class AutoTuneConfig:
     enabled: bool = False
     hold: bool = False
     min_hold_seconds: float = 120.0
-    min_score_delta: float = 8.0
-
-
-@dataclass
-class SourceConfig:
-    enabled: bool = False
-    options: dict[str, Any] = field(default_factory=dict)
+    min_reliability: int = 60
+    min_reliability_delta: float = 8.0
 
 
 @dataclass
@@ -275,36 +233,6 @@ DEFAULT_PRESETS: dict[str, FilterPreset] = {
         modes=["FT8", "FT4", "FT2", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"],
     ),
 }
-
-
-@dataclass
-class NotificationsConfig:
-    """Band-opening notifikace -- lokálně odvozený signál z aktuálně
-    přijatých spotů (žádné externí solar/K-index API, viz scoring.py
-    _propagation_reason a aggregator.band_activity). Každé nové otevření
-    pásma se předá GUI (viz notifications.py)."""
-
-    enabled: bool = True
-    # Kolik odlišných stanic na pásmu už považujeme za "otevřené pásmo".
-    min_distinct_stations: int = 5
-    # Minimální doba mezi dvěma notifikacemi pro TENTÝŽ pásmo, i kdyby
-    # zůstávalo nepřetržitě otevřené (ochrana proti kolísání kolem prahu).
-    cooldown_minutes: float = 30.0
-    # Tvrdý strop počtu notifikací za poslední hodinu napříč všemi pásmy.
-    max_per_hour: int = 10
-
-    def __post_init__(self) -> None:
-        if self.min_distinct_stations < 2:
-            raise ValueError(
-                "notifications.min_distinct_stations musí být alespoň 2, dostal jsem "
-                f"{self.min_distinct_stations!r}"
-            )
-        if self.cooldown_minutes <= 0:
-            raise ValueError(
-                f"notifications.cooldown_minutes musí být kladné číslo, dostal jsem {self.cooldown_minutes!r}"
-            )
-        if self.max_per_hour <= 0:
-            raise ValueError(f"notifications.max_per_hour musí být kladné číslo, dostal jsem {self.max_per_hour!r}")
 
 
 @dataclass
@@ -373,70 +301,6 @@ class DatabaseConfig:
 
 
 @dataclass
-class PollingConfig:
-    """Frekvence dotazování ŽIVÝCH externích zdrojů (PSKReporter, ...) --
-
-    úmyslně oddělená od frekvence obnovování GUI (to obnovuje tabulku
-    kandidátů z DB každých pár sekund bez ohledu na tento interval, viz
-    ``web/static/app.js``) i od intervalu vnitřní polling smyčky
-    (``--poll-interval``, řídí i AUTO TUNE cyklus). ``source_interval_seconds``
-    je minimální doba mezi dvěma reálnými HTTP dotazy na tentýž zdroj --
-    výchozí hodnota (60 s) je zvolena tak, aby PSKReporter nikdy nedostával
-    dotazy častěji, než jeho API rozumně snese (viz HTTP 429 z živého
-    testu).
-    """
-
-    source_interval_seconds: float = 60.0
-    source_backoff_max_seconds: float = 1800.0
-
-    def __post_init__(self) -> None:
-        if self.source_interval_seconds <= 0:
-            raise ValueError(
-                "polling.source_interval_seconds musí být kladné číslo, "
-                f"dostal jsem {self.source_interval_seconds!r}"
-            )
-
-
-@dataclass
-class QRZConfig:
-    """Obecný síťový fallback pro DXCC/zemi, když PREFIX_TABLE (dxcc.py)
-    pro daný callsign nic nenajde -- viz DIAGNOSIS_DXCC_PREFIX_GAP.md a
-    adapters/qrz.py. Defaultně vypnuto (stejný princip jako ostatní živé
-    zdroje, AGENTS.md pravidlo 4/6) -- vyžaduje explicitní QRZ.com XML
-    Subscription účet uživatele (username/password), ne vestavěné/sdílené
-    přihlašovací údaje."""
-
-    enabled: bool = False
-    username: str = ""
-    password: str = ""
-    base_url: str = "https://xmldata.qrz.com/xml/current/"
-    timeout_s: float = 10.0
-    cache_ttl_seconds: float = 86400.0
-
-    def __repr__(self) -> str:
-        # dataclass repr(field=False) jen vypustí pole -- výslovný __repr__
-        # navíc dá najevo, že heslo je vyplněné, bez otisku samotné hodnoty
-        # (viz test_config.py::QRZConfigSafetyTests -- žádný log/repr
-        # výpis config objektu nesmí nikdy vytisknout přihlašovací heslo).
-        password_marker = "***" if self.password else ""
-        return (
-            f"QRZConfig(enabled={self.enabled!r}, username={self.username!r}, "
-            f"password={password_marker!r}, base_url={self.base_url!r}, "
-            f"timeout_s={self.timeout_s!r}, cache_ttl_seconds={self.cache_ttl_seconds!r})"
-        )
-
-    def __post_init__(self) -> None:
-        if self.enabled and not (self.username and self.password):
-            raise ValueError(
-                "qrz.enabled je true, ale qrz.username/qrz.password nejsou vyplněné -- "
-                "QRZ XML API vyžaduje přihlášení vlastním QRZ.com účtem (Subscription). "
-                "Vyplň oba údaje v config.yaml, nebo nech qrz.enabled: false."
-            )
-        if self.timeout_s <= 0:
-            raise ValueError(f"qrz.timeout_s musí být kladné číslo, dostal jsem {self.timeout_s!r}")
-
-
-@dataclass
 class PropagationConfig:
     """Hourly refresh of external propagation evidence."""
 
@@ -451,29 +315,48 @@ class PropagationConfig:
 
 
 @dataclass
+class BandOpeningConfig:
+    window_minutes: float = 15
+    previous_windows: int = 2
+    max_read_gap_minutes: float = 10
+    min_reliability: float = 50
+    min_open_stations: int = 5
+    opening_ratio: float = 1.5
+    opening_delta: float = 2
+    min_closing_previous: float = 5
+    closing_ratio: float = 0.5
+
+    def __post_init__(self) -> None:
+        for name in ("previous_windows", "min_open_stations"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"band_opening.{name} musí být kladné celé číslo")
+        for name in ("window_minutes", "max_read_gap_minutes", "min_reliability",
+                     "opening_ratio", "opening_delta", "min_closing_previous", "closing_ratio"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"band_opening.{name} musí být konečné nezáporné číslo")
+        if not self.window_minutes or not self.max_read_gap_minutes or not self.min_closing_previous:
+            raise ValueError("band_opening vyžaduje kladnou délku okna, limit výpadku a minimum pro zavírání")
+        if self.min_reliability > 100 or self.closing_ratio > 1 or self.opening_ratio < 1:
+            raise ValueError("band_opening má neplatnou Reliability nebo poměr změny")
+
+
+@dataclass
 class AppConfig:
     station: StationConfig = field(default_factory=StationConfig)
     rig: RigConfig = field(default_factory=RigConfig)
     bands: list[str] = field(default_factory=lambda: list(SUPPORTED_BANDS))
     modes: list[str] = field(default_factory=lambda: list(SUPPORTED_MODES))
-    scoring: ScoringConfig = field(default_factory=ScoringConfig)
+    spot_max_age_minutes: float = 15.0
     autotune: AutoTuneConfig = field(default_factory=AutoTuneConfig)
-    sources: dict[str, SourceConfig] = field(default_factory=dict)
     log4om: Log4OMConfig = field(default_factory=Log4OMConfig)
     log4om_lookup: Log4OMLookupConfig = field(default_factory=Log4OMLookupConfig)
     web: WebConfig = field(default_factory=WebConfig)
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
-    polling: PollingConfig = field(default_factory=PollingConfig)
     presets: dict[str, FilterPreset] = field(default_factory=lambda: dict(DEFAULT_PRESETS))
-    notifications: NotificationsConfig = field(default_factory=NotificationsConfig)
     propagation: PropagationConfig = field(default_factory=PropagationConfig)
-    qrz: QRZConfig = field(default_factory=QRZConfig)
-
-
-def _build_source_config(raw: dict) -> SourceConfig:
-    raw = dict(raw or {})
-    enabled = bool(raw.pop("enabled", False))
-    return SourceConfig(enabled=enabled, options=raw)
+    band_opening: BandOpeningConfig = field(default_factory=BandOpeningConfig)
 
 
 def config_from_dict(raw: dict) -> AppConfig:
@@ -498,24 +381,17 @@ def config_from_dict(raw: dict) -> AppConfig:
     bands = list(raw.get("bands") or SUPPORTED_BANDS)
     modes = list(raw.get("modes") or SUPPORTED_MODES)
 
-    scoring_raw = raw.get("scoring", {}) or {}
-    weights = dict(scoring_raw.get("weights") or {})
-    scoring = ScoringConfig(
-        min_score=int(scoring_raw.get("min_score", 60)),
-        spot_max_age_minutes=float(scoring_raw.get("spot_max_age_minutes", 15.0)),
-        weights=weights or ScoringConfig().weights,
-    )
-
+    legacy_scoring = raw.get("scoring", {}) or {}
     autotune_raw = raw.get("autotune", {}) or {}
     autotune = AutoTuneConfig(
         enabled=bool(autotune_raw.get("enabled", False)),
         hold=bool(autotune_raw.get("hold", False)),
         min_hold_seconds=float(autotune_raw.get("min_hold_seconds", 120.0)),
-        min_score_delta=float(autotune_raw.get("min_score_delta", 8.0)),
+        min_reliability=int(autotune_raw.get("min_reliability", legacy_scoring.get("min_score", 60))),
+        min_reliability_delta=float(
+            autotune_raw.get("min_reliability_delta", autotune_raw.get("min_score_delta", 8.0))
+        ),
     )
-
-    sources_raw = raw.get("sources", {}) or {}
-    sources = {name: _build_source_config(cfg) for name, cfg in sources_raw.items()}
 
     log4om_raw = raw.get("log4om", {}) or {}
     log4om = Log4OMConfig(
@@ -550,12 +426,6 @@ def config_from_dict(raw: dict) -> AppConfig:
     db_raw = raw.get("database", {}) or {}
     database = DatabaseConfig(path=db_raw.get("path", "station_agent.sqlite3"))
 
-    polling_raw = raw.get("polling", {}) or {}
-    polling = PollingConfig(
-        source_interval_seconds=float(polling_raw.get("source_interval_seconds", 60.0)),
-        source_backoff_max_seconds=float(polling_raw.get("source_backoff_max_seconds", 1800.0)),
-    )
-
     presets_raw = raw.get("presets", {}) or {}
     if presets_raw:
         presets = {
@@ -569,14 +439,6 @@ def config_from_dict(raw: dict) -> AppConfig:
     else:
         presets = dict(DEFAULT_PRESETS)
 
-    notif_raw = raw.get("notifications", {}) or {}
-    notifications = NotificationsConfig(
-        enabled=bool(notif_raw.get("enabled", True)),
-        min_distinct_stations=int(notif_raw.get("min_distinct_stations", 5)),
-        cooldown_minutes=float(notif_raw.get("cooldown_minutes", 30.0)),
-        max_per_hour=int(notif_raw.get("max_per_hour", 10)),
-    )
-
     propagation_raw = raw.get("propagation", {}) or {}
     propagation = PropagationConfig(
         # Keep an explicit opt-out, but enable the new propagation contract
@@ -589,33 +451,22 @@ def config_from_dict(raw: dict) -> AppConfig:
         sfi_url=str(propagation_raw.get("sfi_url", PropagationConfig().sfi_url)),
     )
 
-    qrz_raw = raw.get("qrz", {}) or {}
-    qrz = QRZConfig(
-        enabled=bool(qrz_raw.get("enabled", False)),
-        username=str(qrz_raw.get("username", "") or ""),
-        password=str(qrz_raw.get("password", "") or ""),
-        base_url=str(qrz_raw.get("base_url", QRZConfig().base_url) or QRZConfig().base_url),
-        timeout_s=float(qrz_raw.get("timeout_s", 10.0)),
-        cache_ttl_seconds=float(qrz_raw.get("cache_ttl_seconds", 86400.0)),
-    )
-
     return AppConfig(
         station=station,
         rig=rig,
         bands=bands,
         modes=modes,
-        scoring=scoring,
+        spot_max_age_minutes=float(
+            raw.get("spot_max_age_minutes", legacy_scoring.get("spot_max_age_minutes", 15.0))
+        ),
         autotune=autotune,
-        sources=sources,
         log4om=log4om,
         log4om_lookup=log4om_lookup,
         web=web,
         database=database,
-        polling=polling,
         presets=presets,
-        notifications=notifications,
         propagation=propagation,
-        qrz=qrz,
+        band_opening=BandOpeningConfig(**(raw.get("band_opening") or {})),
     )
 
 

@@ -2,6 +2,12 @@
 
 Tento soubor popisuje, co bylo 30. 11. 2026 zkopírováno z `C:\StationAgent` na počítači PC2 (Lenovo i7) a porovnáno s větví `master` repozitáře `ladislav-a11y/station-agent`. Směr synchronizace je PC2 → GitHub. Do repozitáře se nedostaly spustitelné soubory, runtime konfigurace, databáze ani logy.
 
+## Aktualizace: novější zdroj je v repozitáři
+
+Zdroj odpoledního buildu (`StationAgent.exe` z 26. 11. 2026 16:46, SHA-256 `e5577b15a460c34d8abf9fe0b6c103299a3dfe75268686852ad3050d2cbbc2f4`) je teď v tomto repozitáři. Nepochází z dekompilace exe. Pochází z lokálního gitu na PC1, cesta `D:\Temp\User\claude\sa-work` (bez remote). Větev `master` toho gitu má 15 commitů; tip je `f844399` (`retry-partial-grid-reads`, 26. 11. 2026).
+
+Historie těch 15 commitů je zachovaná. Živý strom (`station_agent/`, testy, `config.example.yaml` a ostatní cesty balíčku) odpovídá tipu `f844399`. Snímek `pc2_runtime/**` a `Spustit_Station_Agent.bat` zůstávají beze změny jako reference z PC2 a nebyly použity k přepsání živého stromu. Závěr níže, že se Python zdroj z exe nepodařilo obnovit, platí pro dekompilaci z 30. 11. 2026. Samotný zdroj se našel v lokálním gitu na PC1 a je importovaný sem.
+
 ## Co na PC2 běželo
 
 Aktuální program je přenosný balík **PyInstaller** (Python 3.12), soubor `StationAgent.exe`.

@@ -1,1 +1,1 @@
-"""Adaptéry pro zdroje DX spotů (DX Cluster, RBN, PSKReporter, mock, ...)."""
+"""Zdroj spotů z clusteru Log4OM2."""

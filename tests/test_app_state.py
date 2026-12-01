@@ -1,375 +1,296 @@
-"""Integrační testy pro AppState -- ověřuje drátování mezi
-refresh_candidates(), aggregator.band_activity() a BandOpeningTracker
-(viz app_state._check_band_openings), včetně perzistence do DB pro
-GET /api/notifications."""
-
-from __future__ import annotations
-
 import unittest
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
-from station_agent.adapters.mock import MockAdapter
-from station_agent.aggregator import Aggregator
+from station_agent.adapters.log4om_grid import GridSnapshot, parse_grid
 from station_agent.app_state import AppState, PollingLoop
-from station_agent.config import AppConfig, NotificationsConfig
+from station_agent.config import AppConfig, AutoTuneConfig
 from station_agent.db import Database
-from station_agent.models import Candidate, RigState, ScoreResult
-from station_agent.propagation import PropagationContext
+from station_agent.log4om_lookup import QSOVerificationResult, QSOVerificationStatus
+from station_agent.models import Candidate
 from station_agent.rig.mock_rig import MockRig
 from station_agent.rig.rigctld import RigctldError
+from station_agent.web.server import _build_status
 
 
-def build_app_state(notifications_cfg: NotificationsConfig | None = None) -> AppState:
-    config = AppConfig()
-    if notifications_cfg is not None:
-        config.notifications = notifications_cfg
-    db = Database(":memory:")
-    rig = MockRig()
-    aggregator = Aggregator([MockAdapter()], db, config.scoring, qth_latlon=(50.0755, 14.4378))
-    return AppState(config, db, rig, aggregator)
+class AutoTuneSnapshotTests(unittest.TestCase):
+    now = 1000
 
+    def setUp(self):
+        self.source = Mock(name="cluster")
+        self.source.name = "log4om"
+        self.rig = MockRig()
+        db = Database()
+        self.addCleanup(db.close)
+        self.app = AppState(AppConfig(autotune=AutoTuneConfig(
+            enabled=True, min_hold_seconds=120, min_reliability=0, min_reliability_delta=50,
+        )), db, self.rig, self.source)
+        self.current = Candidate("OK1ABC", 14_195_000, "SSB", "20m", self.now, reliability_pct=95)
+        self.other = Candidate("OK2XYZ", 7_030_000, "CW", "40m", self.now, reliability_pct=40)
+        self.assertEqual(self.poll((self.current, self.other)).candidate, self.current)
 
-def build_app_state_with_db(
-    db: Database, notifications_cfg: NotificationsConfig,
-) -> AppState:
-    config = AppConfig()
-    config.notifications = notifications_cfg
-    aggregator = Aggregator(
-        [MockAdapter()], db, config.scoring, qth_latlon=(50.0755, 14.4378)
-    )
-    return AppState(config, db, MockRig(), aggregator)
+    def poll(self, rows, elapsed=0):
+        self.source.fetch.return_value = GridSnapshot(tuple(rows), status="ok")
+        self.app.refresh_candidates(self.now + elapsed)
+        return self.app.run_autotune_cycle(self.now + elapsed)
 
+    def status(self, elapsed=0):
+        with patch("station_agent.web.server.time.time", return_value=self.now + elapsed):
+            return _build_status(self.app)
 
-class BandOpeningIntegrationTests(unittest.TestCase):
-    def test_restart_restores_cooldown_and_global_hourly_limit(self):
-        cfg = NotificationsConfig(
-            enabled=True, min_distinct_stations=2,
-            cooldown_minutes=30.0, max_per_hour=2,
-        )
-        db = Database(":memory:")
-        db.log_band_opening("20m", 3, ts=990.0)
-        db.log_band_opening("40m", 3, ts=995.0)
+    def test_paused_reads_keep_last_list_until_spots_expire_and_resume_on_success(self):
+        self.app.config.spot_max_age_minutes = 1
+        newer = replace(self.other, last_seen=self.now + 30)
+        self.poll((self.current, newer), 30)
+        self.source.fetch.return_value = parse_grid('{"ok":false,"error":"log4om_in_use"}')
+        for elapsed, expected in ((60, [self.current, newer]), (61, [newer])):
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(self.app.refresh_candidates(self.now + elapsed), expected)
+                self.assertEqual(self.app.visible_candidates(self.now + elapsed), expected)
+                status = self.status(elapsed)
+                self.assertEqual(status["sources"], [{"name": "log4om", "status": "paused", "last_error": None}])
+                decision = self.app.run_autotune_cycle(self.now + elapsed)
+                self.assertEqual(decision.action, "NONE")
+                self.assertEqual(decision.reason, "Pracuješ v Log4OM2 – čtení je pozastavené")
+                self.assertEqual(status["autotune_block_reason"], decision.reason)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.assertEqual(self.poll((newer,), 62).candidate, newer)
 
-        app_state = build_app_state_with_db(db, cfg)
-        events = app_state.band_opening_tracker.check(
-            {"20m": 3, "15m": 3}, now=1000.0
-        )
-
-        self.assertEqual(events, [])
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_restart_preserves_transition_deduplication_after_cooldown(self):
-        cfg = NotificationsConfig(
-            enabled=True, min_distinct_stations=2,
-            cooldown_minutes=30.0, max_per_hour=10,
-        )
-        db = Database(":memory:")
-        db.log_band_opening("20m", 3, ts=1000.0)
-
-        app_state = build_app_state_with_db(db, cfg)
-        continuously_open = app_state.band_opening_tracker.check(
-            {"20m": 3}, now=3001.0
-        )
-        app_state.band_opening_tracker.check({"20m": 1}, now=3002.0)
-        reopened = app_state.band_opening_tracker.check({"20m": 3}, now=3003.0)
-
-        self.assertEqual(continuously_open, [])
-        self.assertEqual(len(reopened), 1)
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_hourly_propagation_is_used_by_scoring_and_logged_in_full(self):
-        """Regrese pro audit: snapshot nesmí jen existovat vedle scoringu.
-
-        AppState jej musí předat Aggregatoru ještě před build_candidates() a
-        terminálový DEBUG rozpis musí obsahovat vstupy modelu i všech sedm
-        bodových faktorů každého kandidáta.
-        """
-        app_state = build_app_state()
-        context = PropagationContext(
-            kp=3.0,
-            solar_flux=145.0,
-            observed_at=1_700_000_000.0,
-            source="NOAA fixture",
-            qth_locator="JN79FG",
-            band_quality={"20m": 0.8, "40m": 0.2},
-            explanation="QTH JN79FG; Kp=3.0; SFI=145.0; geomagneticky=0.67",
-        )
-
-        class FixturePropagationService:
-            def refresh_if_due(self, now=None):
-                return context
-
-            @property
-            def context(self):
-                return context
-
-        app_state.propagation = FixturePropagationService()
-        with self.assertLogs("station_agent.app_state", level="DEBUG") as captured:
-            candidates = app_state.refresh_candidates(now=1_700_000_000.0)
-
-        twenty_m = next(candidate for candidate in candidates if candidate.band == "20m")
-        propagation_reason = next(
-            reason for reason in twenty_m.score.reasons if reason.factor == "propagation"
-        )
-        self.assertEqual(propagation_reason.points, app_state.config.scoring.weights["propagation"] * 0.8)
-        self.assertIn("NOAA fixture", propagation_reason.detail)
-        output = "\n".join(captured.output)
-        self.assertIn("kp=3.0", output)
-        self.assertIn("sfi=145.0", output)
-        self.assertIn("20m=0.800", output)
-        for factor in (
-            "freshness", "sources", "needed_dxcc", "signal",
-            "reliability", "propagation", "path_dx",
-        ):
-            self.assertIn(f"{factor}=", output)
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_refresh_candidates_logs_band_opening_when_threshold_crossed(self):
-        # Mock data má na 20m 2 odlišné stanice (JA1XYZ, W1AW) -- práh 2 se
-        # tedy překročí hned prvním refreshem.
-        app_state = build_app_state(
-            NotificationsConfig(enabled=True, min_distinct_stations=2, cooldown_minutes=30.0, max_per_hour=10)
-        )
-        app_state.refresh_candidates(now=1000.0)
-        recent = app_state.db.recent_band_openings()
-        self.assertTrue(any(row["band"] == "20m" for row in recent))
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_band_opening_reason_contains_available_propagation_evidence(self):
-        app_state = build_app_state(
-            NotificationsConfig(
-                enabled=True, min_distinct_stations=2,
-                cooldown_minutes=30.0, max_per_hour=10,
-            )
-        )
-        context = PropagationContext(
-            kp=2.0,
-            solar_flux=150.0,
-            observed_at=1000.0,
-            source="NOAA fixture",
-            qth_locator="JN79FG",
-            band_quality={"20m": 0.82},
-        )
-
-        class FixturePropagationService:
-            @property
-            def context(self):
-                return context
-
-        app_state.propagation = FixturePropagationService()
-        app_state._check_band_openings(
-            [
-                Candidate(
-                    callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-                    first_seen=1000.0, last_seen=1000.0, spotters={"A"},
-                ),
-                Candidate(
-                    callsign="W1AW", freq_hz=14_200_000, mode="SSB", band="20m",
-                    first_seen=1000.0, last_seen=1000.0, spotters={"B"},
-                ),
-            ],
-            now=1000.0,
-        )
-
-        event = app_state.band_opening_tracker.events[0]
-        self.assertIn("Kp 2.0", event.reason)
-        self.assertIn("SFI 150.0", event.reason)
-        self.assertIn("QTH JN79FG", event.reason)
-        self.assertIn("kvalita pásma 82 %", event.reason)
-        self.assertIn("stáří dat 0 min", event.reason)
-        self.assertIn("zdroj NOAA fixture", event.reason)
-        self.assertEqual(app_state.db.recent_band_openings()[0]["reason"], event.reason)
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_band_opening_reason_explains_missing_propagation_data(self):
-        app_state = build_app_state(
-            NotificationsConfig(
-                enabled=True, min_distinct_stations=2,
-                cooldown_minutes=30.0, max_per_hour=10,
-            )
-        )
-        app_state.propagation = None
-        app_state._check_band_openings(
-            [
-                Candidate(
-                    callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-                    first_seen=1000.0, last_seen=1000.0, spotters={"A"},
-                ),
-                Candidate(
-                    callsign="W1AW", freq_hz=14_200_000, mode="SSB", band="20m",
-                    first_seen=1000.0, last_seen=1000.0, spotters={"B"},
-                ),
-            ],
-            now=1000.0,
-        )
-
-        self.assertIn(
-            "propagation data nejsou dostupná",
-            app_state.band_opening_tracker.events[0].reason,
-        )
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_refresh_candidates_does_not_duplicate_on_next_cycle(self):
-        app_state = build_app_state(
-            NotificationsConfig(enabled=True, min_distinct_stations=2, cooldown_minutes=30.0, max_per_hour=10)
-        )
-        app_state.refresh_candidates(now=1000.0)
-        first_count = len(app_state.db.recent_band_openings())
-        app_state.refresh_candidates(now=1005.0)
-        second_count = len(app_state.db.recent_band_openings())
-        self.assertEqual(first_count, second_count, "dokud pásmo zůstává otevřené, nesmí přibýt další záznam")
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_disabled_notifications_never_log_anything(self):
-        app_state = build_app_state(
-            NotificationsConfig(enabled=False, min_distinct_stations=2, cooldown_minutes=30.0, max_per_hour=10)
-        )
-        app_state.refresh_candidates(now=1000.0)
-        self.assertEqual(app_state.db.recent_band_openings(), [])
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_high_threshold_never_fires_for_small_mock_dataset(self):
-        app_state = build_app_state()  # default min_distinct_stations=5, mock nemá tolik stanic na jednom pásmu
-        app_state.refresh_candidates(now=1000.0)
-        self.assertEqual(app_state.db.recent_band_openings(), [])
-        app_state.aggregator.close()
-        app_state.db.close()
-
-
-class CurrentStationScoreFreshnessTests(unittest.TestCase):
-    """Regrese: skóre aktuálně naladěné stanice nesmí zůstat zamrzlé na
-    hodnotě z okamžiku výběru -- AutoTuneEngine.decide() ho porovnává
-    s průběžně přepočítávanými kandidáty (viz autotune.py pravidlo 7),
-    takže se musí aktualizovat stejně jako u ostatních kandidátů."""
-
-    def test_sync_current_score_updates_from_matching_candidate(self):
-        app_state = build_app_state()
-        app_state.current_rig_state = RigState(
-            freq_hz=14_195_000, mode="SSB", tuned_at=1000.0, callsign="JA1XYZ", score=10,
-        )
-        candidate = Candidate(
-            callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-            first_seen=1000.0, last_seen=1000.0, score=ScoreResult(total=77, reasons=[]),
-        )
-
-        app_state._sync_current_score([candidate])
-
-        self.assertEqual(app_state.current_rig_state.score, 77)
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_sync_current_score_recalculates_when_station_not_among_candidates(self):
-        app_state = build_app_state()
-        app_state.current_rig_state = RigState(
-            freq_hz=14_195_000, mode="SSB", tuned_at=1000.0, callsign="JA1XYZ", score=10,
-        )
-        current = Candidate(
-            callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-            first_seen=1000.0, last_seen=1000.0, score=ScoreResult(total=77, reasons=[]),
-        )
-        app_state._sync_current_score([current], now=1000.0)
-
-        app_state._sync_current_score([], now=1000.0 + 20 * 60)
-
-        self.assertLess(app_state.current_rig_state.score, 77)
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_score_drop_changes_best_candidate(self):
-        app_state = build_app_state()
-        app_state.config.autotune.enabled = True
-        app_state.config.autotune.min_hold_seconds = 0
-        app_state.config.autotune.min_score_delta = 5
-        app_state.autotune_engine.min_score = 0
-        current = Candidate(
-            callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-            first_seen=1000.0, last_seen=1000.0, score=ScoreResult(total=90, reasons=[]),
-        )
-        app_state.current_rig_state = RigState(
-            freq_hz=current.freq_hz, mode=current.mode, tuned_at=1000.0,
-            callsign=current.callsign, score=90,
-        )
-        app_state._sync_current_score([current], now=1000.0)
-        refreshed_current = Candidate(
-            callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-            first_seen=1000.0, last_seen=2200.0,
-            score=ScoreResult(total=40, reasons=[]),
-        )
-        challenger = Candidate(
-            callsign="W1AW", freq_hz=14_200_000, mode="SSB", band="20m",
-            first_seen=2200.0, last_seen=2200.0,
-            score=ScoreResult(total=60, reasons=[]),
-        )
-
-        app_state._sync_current_score([challenger, refreshed_current], now=2200.0)
-        app_state.latest_candidates = [challenger, refreshed_current]
-        rescored_current = app_state.current_rig_state.score
-        decision = app_state.run_autotune_cycle(now=2200.0)
-
-        self.assertLess(rescored_current, 60)
-        self.assertEqual(decision.action, "TUNE")
-        self.assertEqual(decision.candidate.callsign, "W1AW")
-        app_state.aggregator.close()
-        app_state.db.close()
-
-    def test_disappeared_current_station_remains_in_score_comparison(self):
-        app_state = build_app_state()
-        app_state.config.autotune.enabled = True
-        app_state.config.autotune.min_hold_seconds = 0
-        app_state.config.autotune.min_score_delta = 50
-        app_state.autotune_engine.min_score = 0
-        current = Candidate(
-            callsign="JA1XYZ", freq_hz=14_195_000, mode="SSB", band="20m",
-            first_seen=1000.0, last_seen=1000.0, score=ScoreResult(total=80, reasons=[]),
-        )
-        app_state.current_rig_state = RigState(
-            freq_hz=current.freq_hz, mode=current.mode, tuned_at=1000.0,
-            callsign=current.callsign, score=80,
-        )
-        app_state._sync_current_score([current], now=1000.0)
-        challenger = Candidate(
-            callsign="W1AW", freq_hz=14_200_000, mode="SSB", band="20m",
-            first_seen=1010.0, last_seen=1010.0,
-            score=ScoreResult(total=81, reasons=[]),
-        )
-
-        app_state._sync_current_score([challenger], now=1010.0)
-        app_state.latest_candidates = [challenger]
-        refreshed_score = app_state.current_rig_state.score
-        decision = app_state.run_autotune_cycle(now=1010.0)
-
-        self.assertIsNotNone(refreshed_score)
+    def test_entry_keeps_updating_rows_and_respects_last_tune_time_after_clear(self):
+        self.app.db.save_autotune_preferences(True, False, 120, 50, 0)
+        saved = self.app.db.load_autotune_preferences()
+        self.source.fetch.return_value = GridSnapshot((self.other,), status="ok", entry="OK3ABC/P")
+        self.assertEqual(self.app.refresh_candidates(self.now + 1), [self.other])
+        decision = self.app.run_autotune_cycle(self.now + 1)
         self.assertEqual(decision.action, "NONE")
-        self.assertIn("min_score_delta", decision.reason)
-        app_state.aggregator.close()
-        app_state.db.close()
+        self.assertEqual(decision.reason, "v Log4OM2 máš rozepsané spojení s OK3ABC/P")
+        self.assertEqual(self.status(1)["autotune_block_reason"], decision.reason)
+        for elapsed in (2, 119):
+            self.assertIn("minimální doba držení", self.poll((self.other,), elapsed).reason)
+            self.assertEqual(self.app.current_rig_state.tuned_at, self.now)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.assertEqual(self.poll((self.other,), 120).candidate, self.other)
+        self.assertFalse(self.app.config.autotune.hold)
+        self.assertTrue(self.app.config.autotune.enabled)
+        self.assertEqual(self.app.db.load_autotune_preferences(), saved)
 
-    def test_refresh_candidates_updates_score_of_currently_tuned_station(self):
-        """End-to-end: dřív refresh_candidates() přepočítal skóre jen pro
-        ostatní kandidáty a current_rig_state.score zůstal navždy takový,
-        jaký byl v okamžiku ladění (apply_decision) -- i po refreshi, který
-        pro tu samou stanici spočítal jiné skóre."""
-        app_state = build_app_state()
-        app_state.refresh_candidates(now=1_700_000_000.0)
-        app_state.current_rig_state = RigState(
-            freq_hz=14_195_000, mode="SSB", tuned_at=1_700_000_000.0,
-            callsign="JA1XYZ", score=1,
+    def test_manual_tune_works_during_both_operator_activity_states(self):
+        for snapshot in (
+            parse_grid('{"ok":false,"error":"log4om_in_use"}'),
+            GridSnapshot((self.other,), status="ok", entry="OK3ABC"),
+        ):
+            with self.subTest(snapshot=snapshot):
+                self.app.config.autotune.enabled = False
+                self.app.config.autotune.hold = True
+                self.app.db.save_autotune_preferences(False, True, 120, 50, 0)
+                saved = self.app.db.load_autotune_preferences()
+                self.source.fetch.return_value = snapshot
+                self.app.refresh_candidates(self.now + 1)
+                self.assertEqual(self.app.run_autotune_cycle(self.now + 1).action, "NONE")
+                self.assertTrue(self.app.config.autotune.hold)
+                self.assertEqual(self.app.db.load_autotune_preferences(), saved)
+                with patch("station_agent.app_state.time.time", return_value=self.now + 1):
+                    manual = self.app.manual_tune(self.other.callsign, self.other.freq_hz, self.other.mode)
+                self.assertEqual(manual.candidate, self.other)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz, self.other.freq_hz, self.other.freq_hz])
+
+    def test_shortened_reordered_snapshot_updates_exact_spot_then_clears_it_on_drop(self):
+        updated = replace(self.current, reliability_pct=91, last_seen=self.now + 1)
+        self.assertEqual(self.poll((self.other, updated), 1).action, "NONE")
+        self.assertEqual(self.status(1)["rig"]["reliability_pct"], 91)
+
+        self.source.fetch.return_value = GridSnapshot((self.other,), status="ok")
+        self.app.refresh_candidates(self.now + 2)
+        self.assertIsNone(self.app.current_rig_state.reliability_pct)
+        status = self.status(2)
+        self.assertEqual(status["rig"]["spot_status"], "missing")
+        self.assertEqual(status["rig"]["callsign"], self.current.callsign)
+        self.assertEqual(status["rig"]["freq_hz"], self.current.freq_hz)
+        self.assertIsNone(status["rig"]["reliability_pct"])
+        self.assertIsNone(status["autotune"]["autotune_remaining_seconds"])
+        decision = self.app.run_autotune_cycle(self.now + 2)
+        self.assertEqual(decision.candidate, self.other)
+        self.assertIn("dosavadní spot v clusteru chybí nebo vypršel", decision.reason)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz, self.other.freq_hz])
+        self.assertEqual(self.app.current_rig_state.tuned_at, self.now + 2)
+
+    def test_failed_poll_and_log4om_restart_do_not_retune_on_cached_or_error_rows(self):
+        for snapshot in (
+            GridSnapshot((self.other,), status="error", error="Čtení tabulky selhalo."),
+            parse_grid('{"ok":false,"error":"cluster_grid_not_found"}'),
+            parse_grid('{"ok":false,"error":"log4om_not_running"}'),
+            parse_grid('{"ok":false,"error":"log4om_starting"}'),
+        ):
+            with self.subTest(error=snapshot.error):
+                self.source.fetch.return_value = snapshot
+                self.assertEqual(self.app.refresh_candidates(self.now + 1), [])
+                decision = self.app.run_autotune_cycle(self.now + 1)
+                self.assertEqual((decision.action, decision.reason), ("NONE", snapshot.error))
+                status = self.status(1)
+                self.assertEqual(status["autotune_block_reason"], snapshot.error)
+                self.assertEqual(status["rig"]["spot_status"], "unavailable")
+                self.assertIsNone(status["rig"]["reliability_pct"])
+                self.assertEqual(status["rig"]["callsign"], self.current.callsign)
+                self.assertEqual(self.poll((self.other, self.current), 2).action, "NONE")
+                self.assertEqual(self.status(2)["rig"]["spot_status"], "visible")
+                self.assertEqual(self.status(2)["rig"]["reliability_pct"], 95)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+
+    def test_source_exception_invalidates_previous_snapshot(self):
+        self.source.fetch.side_effect = OSError("read failed")
+        with self.assertLogs("station_agent.app_state", level="ERROR"):
+            self.assertEqual(self.app.refresh_candidates(self.now + 1), [])
+        self.assertIn("nelze načíst", self.app.run_autotune_cycle(self.now + 1).reason)
+        self.assertEqual(self.status(1)["rig"]["spot_status"], "unavailable")
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+
+    def test_expiry_without_new_read_at_inclusive_age_boundary(self):
+        self.app.config.spot_max_age_minutes = 1
+        stronger = replace(self.other, last_seen=self.now + 59, reliability_pct=100)
+        self.assertIn("doba držení", self.poll((self.current, stronger), 60).reason)
+        self.assertEqual(self.status(60)["rig"]["spot_status"], "visible")
+        self.assertEqual(self.status(61)["rig"]["spot_status"], "missing")
+        self.assertIsNone(self.status(61)["rig"]["reliability_pct"])
+        self.assertEqual(self.app.run_autotune_cycle(self.now + 61).candidate, stronger)
+
+    def test_same_callsign_other_frequency_mode_and_band_require_new_decision(self):
+        self.app.config.autotune.min_reliability = 50
+        other_band = replace(self.current, freq_hz=7_065_000, band="40m", reliability_pct=40)
+        for replacement, reason in (
+            (replace(self.current, freq_hz=14_205_000, reliability_pct=None), "nemá známou Reliability"),
+            (replace(self.current, freq_hz=14_205_000, mode="CW", reliability_pct=40), "minimální Reliability 50 %"),
+            (other_band, "minimální Reliability 50 %"),
+        ):
+            with self.subTest(replacement=replacement):
+                decision = self.poll((replacement,), 1)
+                self.assertEqual(decision.action, "NONE")
+                self.assertIn(reason, decision.reason)
+                self.assertIsNone(self.app.current_rig_state.reliability_pct)
+                self.assertEqual(self.status(1)["rig"]["spot_status"], "missing")
+        band = self.app.config.bands
+        self.app.config.bands = ["20m"]
+        self.assertIn("vybranému pásmu a módu", self.poll((other_band,), 2).reason)
+        self.app.config.bands = band
+        self.app.config.autotune.min_reliability = 40
+        self.assertEqual(self.poll((other_band,), 3).candidate, other_band)
+        self.assertEqual(self.status(3)["rig"]["reliability_pct"], 40)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz, other_band.freq_hz])
+
+    def test_same_callsign_can_move_to_new_valid_mode_or_frequency(self):
+        moved = replace(self.current, freq_hz=14_205_000, reliability_pct=40)
+        self.assertEqual(self.poll((moved,), 1).candidate, moved)
+        digital = replace(moved, freq_hz=14_074_000, mode="FT8", reliability_pct=30)
+        self.app.config.modes = ["SSB"]
+        self.assertIn("vybranému pásmu a módu", self.poll((digital,), 2).reason)
+        self.app.config.modes = ["FT8"]
+        self.assertEqual(self.poll((digital,), 3).candidate, digital)
+        self.assertEqual(self.rig.set_mode_calls, ["SSB", "SSB", "FT8"])
+
+    def test_empty_table_and_unknown_reliability_are_different_reasons(self):
+        self.assertIn("tabulka clusteru Log4OM2 je prázdná", self.poll((), 1).reason)
+        self.assertEqual(self.status(1)["rig"]["spot_status"], "missing")
+        unknown = replace(self.current, reliability_pct=None)
+        self.assertIn("nemá známou Reliability", self.poll((unknown,), 2).reason)
+        self.assertEqual(self.status(2)["rig"]["spot_status"], "visible")
+        self.assertIsNone(self.status(2)["rig"]["reliability_pct"])
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+
+    def test_unknown_reliability_of_current_spot_keeps_hold_then_compares_against_zero(self):
+        unknown = replace(self.current, reliability_pct=None)
+        self.assertIn("doba držení", self.poll((unknown, self.other), 119).reason)
+        self.assertIn("rozdíl Reliability 40 p. b.", self.poll((unknown, self.other), 120).reason)
+        minimum_delta = replace(self.other, reliability_pct=50)
+        self.assertEqual(self.poll((unknown, minimum_delta), 121).candidate, minimum_delta)
+
+    def test_filtered_current_station_stays_only_when_no_candidate_meets_minimum(self):
+        self.app.config.modes = ["CW"]
+        self.app.config.autotune.min_reliability = 41
+        decision = self.poll((self.other, self.current), 1)
+        self.assertEqual(decision.action, "NONE")
+        self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
+        self.assertIn("minimální Reliability 41 %", decision.reason)
+        status = self.status(1)
+        self.assertEqual(status["rig"]["spot_status"], "hidden")
+        self.assertEqual(status["rig"]["reliability_pct"], 95)
+        self.assertIsNone(status["autotune"]["autotune_remaining_seconds"])
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.app.config.autotune.min_reliability = 40
+        self.assertEqual(self.app.run_autotune_cycle(self.now + 2).candidate, self.other)
+
+    def test_merged_spot_keeps_hold_and_delta_until_worked_filter_excludes_it(self):
+        merged = replace(self.current, freq_hz=14_205_000, reliability_pct=30)
+        self.source.fetch.return_value = GridSnapshot(
+            (merged, self.other), observed_candidates=(self.current, merged, self.other), status="ok"
         )
+        self.app.refresh_candidates(self.now + 1)
+        self.assertEqual(self.status(1)["rig"]["spot_status"], "hidden")
+        self.assertIn("doba držení", self.app.run_autotune_cycle(self.now + 1).reason)
+        self.assertIn("rozdíl Reliability -55 p. b.", self.app.run_autotune_cycle(self.now + 120).reason)
 
-        app_state.refresh_candidates(now=1_700_000_050.0)
+        checker = Mock()
+        checker.check.side_effect = lambda call, mode, freq: QSOVerificationResult(
+            QSOVerificationStatus.MATCH if freq == self.current.freq_hz else QSOVerificationStatus.NO_MATCH,
+            "ověřeno",
+        )
+        self.app.log4om_checker = checker
+        self.app.log4om_filter_enabled = True
+        self.app.apply_candidate_filters(self.now + 120)
+        decision = self.app.run_autotune_cycle(self.now + 120)
+        self.assertEqual(decision.candidate, self.other)
+        self.assertIn("filtru potvrzených QSO", decision.reason)
+        checker.check.assert_any_call(self.current.callsign, self.current.mode, self.current.freq_hz)
 
-        updated = next(c for c in app_state.latest_candidates if c.callsign == "JA1XYZ")
-        self.assertEqual(app_state.current_rig_state.score, updated.score.total)
-        self.assertNotEqual(app_state.current_rig_state.score, 1)
-        app_state.aggregator.close()
-        app_state.db.close()
+    def test_actual_receiver_mode_and_band_are_used_after_external_change(self):
+        self.app.config.bands = ["20m", "40m"]
+        self.app.config.modes = ["SSB", "CW"]
+        with patch.object(self.rig, "get_mode", return_value="FT8"):
+            decision = self.poll((self.other, self.current), 1)
+        self.assertEqual(decision.candidate, self.current)
+        self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
+        with patch.object(self.rig, "get_frequency", return_value=21_195_000):
+            decision = self.poll((self.other, self.current), 2)
+        self.assertEqual(decision.candidate, self.current)
+        self.assertIn("naladěná stanice neodpovídá filtru", decision.reason)
+
+    def test_receiver_read_error_blocks_tuning_and_recovers(self):
+        self.app.config.modes = ["CW"]
+        with patch.object(self.rig, "get_status", side_effect=RigctldError("disconnected")):
+            decision = self.poll((self.other, self.current), 1)
+        self.assertEqual(decision.action, "NONE")
+        self.assertIn("přijímače nelze načíst", decision.reason)
+        self.assertEqual(self.status(1)["autotune_block_reason"], decision.reason)
+        self.assertEqual(self.rig.set_frequency_calls, [self.current.freq_hz])
+        self.assertEqual(self.app.run_autotune_cycle(self.now + 2).candidate, self.other)
+
+    def test_rig_errors_report_actual_readback_and_retry(self):
+        self.source.fetch.return_value = GridSnapshot((self.other,), status="ok")
+        self.app.refresh_candidates(self.now + 1)
+        for method, expected_frequency, expected_call in (
+            ("set_frequency", self.current.freq_hz, self.current.callsign),
+            ("set_mode", self.other.freq_hz, None),
+        ):
+            with self.subTest(method=method):
+                with patch.object(self.rig, method, side_effect=RigctldError("disconnected")):
+                    with self.assertRaises(RigctldError):
+                        self.app.run_autotune_cycle(self.now + 1)
+                status = self.status(1)
+                self.assertEqual(status["last_decision"]["action"], "ERROR")
+                self.assertIn("naladění na OK2XYZ selhalo", status["last_decision"]["reason"])
+                self.assertEqual(status["rig"]["freq_hz"], expected_frequency)
+                self.assertEqual(status["rig"]["callsign"], expected_call)
+                self.assertEqual(len(self.app.db.autotune_history()), 1)
+        self.assertEqual(self.app.run_autotune_cycle(self.now + 2).candidate, self.other)
+        self.assertEqual(len(self.app.db.autotune_history()), 2)
+
+    def test_failed_rig_readback_clears_unverified_state(self):
+        self.source.fetch.return_value = GridSnapshot((self.other,), status="ok")
+        self.app.refresh_candidates(self.now + 1)
+        with patch.object(self.rig, "set_mode", side_effect=RigctldError("disconnected")), patch.object(
+            self.rig, "get_status", side_effect=[self.rig.get_status(), RigctldError("disconnected")]
+        ):
+            with self.assertRaises(RigctldError):
+                self.app.run_autotune_cycle(self.now + 1)
+        self.assertIsNone(self.status(1)["rig"])
 
 
 class PollingLoopRigctldConnectionErrorTests(unittest.TestCase):

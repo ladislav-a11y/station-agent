@@ -4,7 +4,7 @@ import unittest
 
 from station_agent import log4om
 from station_agent.log4om import Log4OMBridge, build_prefill_fields, build_prefill_xml
-from station_agent.models import Candidate, DXCCEntity, ScoreResult
+from station_agent.models import Candidate
 
 
 def make_candidate() -> Candidate:
@@ -14,12 +14,9 @@ def make_candidate() -> Candidate:
         freq_hz=14_195_000,
         mode="SSB",
         band="20m",
-        first_seen=now,
         last_seen=now,
-        dxcc=DXCCEntity("Czech Republic", "OK", "EU", 50.0, 14.0),
+        country="Czech Republic",
         bearing_deg=91.2,
-        distance_km=1234.5,
-        score=ScoreResult(total=80, reasons=[]),
     )
 
 
@@ -32,13 +29,7 @@ class PrefillBuildingTests(unittest.TestCase):
         self.assertEqual(fields["mode"], "SSB")
         self.assertEqual(fields["dxcc"], "Czech Republic")
         self.assertEqual(fields["bearing_deg"], "91")
-        self.assertEqual(fields["distance_km"], "1234")
 
-    def test_build_prefill_fields_missing_distance_is_empty_string(self):
-        candidate = make_candidate()
-        candidate.distance_km = None
-        fields = build_prefill_fields(candidate)
-        self.assertEqual(fields["distance_km"], "")
 
     def test_missing_station_callsign_is_omitted_instead_of_replaced(self):
         fields = build_prefill_fields(make_candidate(), station_callsign=None)

@@ -7,9 +7,6 @@ from unittest import mock
 from station_agent.bandplan import SUPPORTED_BANDS
 from station_agent.modes import SUPPORTED_MODES
 from station_agent.config import (
-    NotificationsConfig,
-    PollingConfig,
-    QRZConfig,
     Log4OMLookupConfig,
     StationConfig,
     WebConfig,
@@ -112,9 +109,6 @@ class RuntimeConfigContractTests(unittest.TestCase):
         self.assertFalse(example.log4om_lookup.enabled)
         self.assertEqual(example.log4om_lookup.username, "")
         self.assertEqual(example.log4om_lookup.password, "")
-        self.assertFalse(example.qrz.enabled)
-        self.assertEqual(example.qrz.username, "")
-        self.assertEqual(example.qrz.password, "")
 
 class LoadConfigTests(unittest.TestCase):
     def test_all_station_identity_fields_are_optional(self):
@@ -161,12 +155,10 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual(config.station.callsign, "OK1TEST")
         self.assertEqual(config.rig.mode, "mock")
         self.assertEqual(config.bands, ["20m", "40m"])
-        self.assertEqual(config.scoring.min_score, 55)
+        self.assertEqual(config.autotune.min_reliability, 55)
         self.assertTrue(config.autotune.enabled)
         self.assertEqual(config.autotune.min_hold_seconds, 90)
-        self.assertEqual(config.autotune.min_score_delta, 5)
-        self.assertFalse(config.sources["dx_cluster"].enabled)
-        self.assertEqual(config.sources["dx_cluster"].options["host"], "example.net")
+        self.assertEqual(config.autotune.min_reliability_delta, 5)
         self.assertEqual(config.log4om.host, "127.0.0.1")
         self.assertEqual(config.log4om.port, 2333)
         self.assertEqual(config.log4om_lookup.path, "C:/logs/custom.sqlite")
@@ -336,49 +328,13 @@ class LoadConfigTests(unittest.TestCase):
         config = config_from_dict({"propagation": {"enabled": False}})
         self.assertFalse(config.propagation.enabled)
 
-    def test_polling_defaults_when_section_missing(self):
-        # MINIMAL_YAML výše nemá žádnou sekci `polling:` -- musí se použít
-        # bezpečný výchozí interval (>= 60s), aby živé zdroje (PSKReporter)
-        # nikdy nebyly dotazovány častěji, i když si uživatel config.yaml
-        # nedoplní.
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.yaml"
-            path.write_text(MINIMAL_YAML, encoding="utf-8")
-            config = load_config(path)
-        self.assertGreaterEqual(config.polling.source_interval_seconds, 60.0)
-        self.assertEqual(config.polling.source_backoff_max_seconds, 1800.0)
-
-    def test_polling_section_is_parsed(self):
-        yaml_text = MINIMAL_YAML + (
-            "\npolling:\n  source_interval_seconds: 90\n  source_backoff_max_seconds: 600\n"
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.yaml"
-            path.write_text(yaml_text, encoding="utf-8")
-            config = load_config(path)
-        self.assertEqual(config.polling.source_interval_seconds, 90.0)
-        self.assertEqual(config.polling.source_backoff_max_seconds, 600.0)
 
     def test_example_config_loads(self):
         config = load_config(REPO_ROOT / "config.example.yaml")
         self.assertEqual(config.rig.mode, "mock")
         self.assertEqual(config.web.host, "127.0.0.1")
         self.assertFalse(config.autotune.enabled)
-        self.assertFalse(config.sources["dx_cluster"].enabled)
-        self.assertFalse(config.sources["rbn"].enabled)
-        self.assertFalse(config.sources["pskreporter"].enabled)
         self.assertFalse(config.log4om.enabled)
-        self.assertEqual(sum(config.scoring.weights.values()), 100)
-        self.assertGreaterEqual(config.polling.source_interval_seconds, 60.0)
-
-
-class PollingConfigSafetyTests(unittest.TestCase):
-    def test_rejects_non_positive_interval(self):
-        with self.assertRaises(ValueError):
-            PollingConfig(source_interval_seconds=0)
-
-    def test_default_interval_is_at_least_60s(self):
-        self.assertGreaterEqual(PollingConfig().source_interval_seconds, 60.0)
 
 
 class WebConfigSafetyTests(unittest.TestCase):
@@ -403,55 +359,6 @@ class WebConfigSafetyTests(unittest.TestCase):
     def test_accepts_port_at_range_boundaries(self):
         WebConfig(host="127.0.0.1", port=0)
         WebConfig(host="127.0.0.1", port=65535)
-
-
-class QRZConfigSafetyTests(unittest.TestCase):
-    def test_disabled_by_default(self):
-        config = config_from_dict({})
-        self.assertFalse(config.qrz.enabled)
-        self.assertEqual(config.qrz.username, "")
-        self.assertEqual(config.qrz.password, "")
-
-    def test_enabled_without_credentials_raises(self):
-        with self.assertRaises(ValueError):
-            QRZConfig(enabled=True, username="", password="")
-        with self.assertRaises(ValueError):
-            QRZConfig(enabled=True, username="OK1ABC", password="")
-
-    def test_enabled_with_credentials_is_accepted(self):
-        cfg = QRZConfig(enabled=True, username="OK1ABC", password="secret")
-        self.assertTrue(cfg.enabled)
-
-    def test_repr_never_exposes_plaintext_password(self):
-        cfg = QRZConfig(enabled=True, username="OK1ABC", password="s3cr3t-p4ss")
-        self.assertNotIn("s3cr3t-p4ss", repr(cfg))
-        self.assertNotIn("s3cr3t-p4ss", str(cfg))
-        self.assertIn("OK1ABC", repr(cfg))
-
-    def test_repr_of_empty_password_does_not_claim_it_is_set(self):
-        cfg = QRZConfig()
-        self.assertNotIn("***", repr(cfg))
-
-    def test_rejects_non_positive_timeout(self):
-        with self.assertRaises(ValueError):
-            QRZConfig(timeout_s=0)
-
-    def test_parsed_from_raw_dict(self):
-        raw = {
-            "qrz": {
-                "enabled": True,
-                "username": "OK1ABC",
-                "password": "secret",
-                "timeout_s": 5,
-                "cache_ttl_seconds": 3600,
-            }
-        }
-        config = config_from_dict(raw)
-        self.assertTrue(config.qrz.enabled)
-        self.assertEqual(config.qrz.username, "OK1ABC")
-        self.assertEqual(config.qrz.password, "secret")
-        self.assertEqual(config.qrz.timeout_s, 5.0)
-        self.assertEqual(config.qrz.cache_ttl_seconds, 3600.0)
 
 
 class PresetsConfigTests(unittest.TestCase):
@@ -529,35 +436,6 @@ class PresetsConfigTests(unittest.TestCase):
         self.assertEqual(config.presets["ssb"].modes, ["SSB"])
         self.assertEqual(config.presets["cw"].modes, ["CW"])
         self.assertNotEqual(config.presets["digi"].modes, config.presets["all"].modes)
-
-
-class NotificationsConfigTests(unittest.TestCase):
-    def test_defaults(self):
-        cfg = NotificationsConfig()
-        self.assertTrue(cfg.enabled)
-        self.assertGreaterEqual(cfg.min_distinct_stations, 2)
-        self.assertGreater(cfg.cooldown_minutes, 0)
-        self.assertGreater(cfg.max_per_hour, 0)
-
-    def test_rejects_too_low_min_distinct_stations(self):
-        with self.assertRaises(ValueError):
-            NotificationsConfig(min_distinct_stations=1)
-
-    def test_rejects_non_positive_cooldown(self):
-        with self.assertRaises(ValueError):
-            NotificationsConfig(cooldown_minutes=0)
-
-    def test_rejects_non_positive_max_per_hour(self):
-        with self.assertRaises(ValueError):
-            NotificationsConfig(max_per_hour=0)
-
-    def test_parsed_from_dict(self):
-        raw = {"notifications": {"enabled": False, "min_distinct_stations": 3, "cooldown_minutes": 10, "max_per_hour": 4}}
-        config = config_from_dict(raw)
-        self.assertFalse(config.notifications.enabled)
-        self.assertEqual(config.notifications.min_distinct_stations, 3)
-        self.assertEqual(config.notifications.cooldown_minutes, 10)
-        self.assertEqual(config.notifications.max_per_hour, 4)
 
 
 if __name__ == "__main__":

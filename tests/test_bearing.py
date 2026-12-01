@@ -1,10 +1,8 @@
 import unittest
 
 from station_agent.bearing import (
-    bearing_and_distance,
-    haversine_distance_km,
-    initial_bearing_deg,
     maidenhead_to_latlon,
+    rotator_bearing_deg,
     validate_latlon,
 )
 
@@ -73,31 +71,17 @@ class MaidenheadTests(unittest.TestCase):
         self.assertAlmostEqual(lon, lon6, delta=2.0 / 24.0)
 
 
-class BearingDistanceTests(unittest.TestCase):
+class BearingTests(unittest.TestCase):
     def test_coordinate_validation_rejects_non_finite_and_out_of_range(self):
         for coordinates in ((float("nan"), 14), (50, float("inf")), (91, 14), (50, -181)):
             with self.subTest(coordinates=coordinates), self.assertRaises(ValueError):
                 validate_latlon(*coordinates)
 
-    def test_combined_calculation_rejects_invalid_endpoint(self):
-        with self.assertRaisesRegex(ValueError, "stanice"):
-            bearing_and_distance(50, 14, 91, 10)
 
-    def test_bearing_due_east(self):
-        bearing = initial_bearing_deg(0, 0, 0, 10)
-        self.assertAlmostEqual(bearing, 90, delta=0.5)
-
-    def test_bearing_due_north(self):
-        bearing = initial_bearing_deg(0, 0, 10, 0)
-        self.assertAlmostEqual(bearing, 0, delta=0.5)
-
-    def test_distance_zero_for_same_point(self):
-        self.assertAlmostEqual(haversine_distance_km(50.0, 14.0, 50.0, 14.0), 0.0, places=6)
-
-    def test_bearing_and_distance_combined(self):
-        bearing, distance = bearing_and_distance(50.0755, 14.4378, 35.6762, 139.6503)
-        self.assertTrue(0 <= bearing < 360)
-        self.assertGreater(distance, 8000)  # Praha -> Tokio je řádově 9000 km
+    def test_rotator_folds_short_path_into_mechanical_range(self):
+        for bearing, expected in ((0, 180), (89, 269), (90, 90), (270, 270), (271, 91), (360, 180)):
+            with self.subTest(bearing=bearing):
+                self.assertEqual(rotator_bearing_deg(bearing), expected)
 
 
 if __name__ == "__main__":

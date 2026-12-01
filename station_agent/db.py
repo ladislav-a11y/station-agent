@@ -1,4 +1,4 @@
-"""SQLite perzistence: historie spotů, "worked" DXCC cache, audit AUTO TUNE.
+"""SQLite perzistence: audit ladění, historie QSO a nastavení GUI.
 
 Žádná ORM vrstva navíc -- stdlib sqlite3 je pro rozsah projektu dostatečný
 a snadno testovatelný přes ``:memory:`` databázi.
@@ -11,51 +11,15 @@ import sqlite3
 import time
 from pathlib import Path
 
-from station_agent.models import Spot
-
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS spots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    callsign TEXT NOT NULL,
-    freq_hz INTEGER NOT NULL,
-    mode TEXT NOT NULL,
-    band TEXT NOT NULL,
-    ts REAL NOT NULL,
-    source TEXT NOT NULL,
-    snr_db REAL,
-    comment TEXT DEFAULT '',
-    spotter TEXT DEFAULT '',
-    country TEXT,
-    locator TEXT,
-    bearing_deg REAL,
-    distance_km REAL
-);
-CREATE INDEX IF NOT EXISTS idx_spots_callsign_ts ON spots(callsign, ts);
-CREATE INDEX IF NOT EXISTS idx_spots_ts ON spots(ts);
-
-CREATE TABLE IF NOT EXISTS worked_entities (
-    dxcc_name TEXT PRIMARY KEY,
-    first_worked_ts REAL NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS autotune_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
     callsign TEXT NOT NULL,
     freq_hz INTEGER NOT NULL,
     mode TEXT NOT NULL,
-    score INTEGER,
     reason TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS band_openings (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ts REAL NOT NULL,
-    band TEXT NOT NULL,
-    station_count INTEGER NOT NULL,
-    reason TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_band_openings_ts ON band_openings(ts);
 
 CREATE TABLE IF NOT EXISTS qso_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -75,6 +39,7 @@ CREATE TABLE IF NOT EXISTS filter_preferences (
     modes_json TEXT NOT NULL
 );
 
+-- Původní názvy prahů v SQLite kvůli kompatibilitě se staršími databázemi.
 CREATE TABLE IF NOT EXISTS autotune_preferences (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     enabled INTEGER NOT NULL,
@@ -98,19 +63,6 @@ class Database:
         try:
             self._conn.row_factory = sqlite3.Row
             self._conn.executescript(SCHEMA)
-            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(band_openings)")}
-            if "reason" not in columns:
-                self._conn.execute("ALTER TABLE band_openings ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
-            spot_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(spots)")}
-            for name, column_type in (
-                ("country", "TEXT"),
-                ("locator", "TEXT"),
-                ("bearing_deg", "REAL"),
-                ("distance_km", "REAL"),
-            ):
-                if name not in spot_columns:
-                    self._conn.execute(f"ALTER TABLE spots ADD COLUMN {name} {column_type}")
-            self._conn.commit()
             self._enable_incremental_vacuum()
         except Exception:
             # Např. `path` míří na existující soubor, který není platná
@@ -127,17 +79,7 @@ class Database:
         """Zapne ``auto_vacuum = INCREMENTAL`` a jednorázově zkomprimuje
         soubor.
 
-        Live test 03.09.2026 odhalil nestandardní chování: `spots` se sice
-        pravidelně čistí (viz `app_state.refresh_candidates` ->
-        `purge_older_than`), ale bez `auto_vacuum` SQLite uvolněné stránky
-        po DELETE nevrací OS -- zůstávají ve freelistu uvnitř souboru. Po
-        dnech nepřetržitého provozu tak soubor na disku naroste na stovky
-        MB, i když v tabulkách reálně zůstávají jen řádky z posledního
-        `spot_max_age_minutes` okna (ověřeno: `station_agent.sqlite3` mělo
-        72051 stránek, z toho 71817 (99,7 %) ve freelistu). Přepnutí režimu
-        na existující databázi vyžaduje `VACUUM` -- proto se dělá jen
-        jednou (další start už `auto_vacuum` najde zapnuté a přeskočí).
-        In-memory databáze (testy) tímto problémem netrpí, přeskakuje se.
+        Uvolní stránky po vyčištění starších databází.
         """
         if self.path == ":memory:":
             return
@@ -156,150 +98,25 @@ class Database:
     def __exit__(self, *exc_info) -> None:
         self.close()
 
-    # -- spots -----------------------------------------------------------
+    # -- GUI filtry -----------------------------------------------------------
 
-    def insert_spot(self, spot: Spot) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO spots (
-                callsign, freq_hz, mode, band, ts, source, snr_db, comment,
-                spotter, country, locator, bearing_deg, distance_km
+    def save_filter_preferences(
+        self, bands: list[str], modes: list[str], *, exclude_worked_qsos: bool | None = None
+    ) -> None:
+        """Atomicky uloží módy, pásma a případnou změnu filtru hotových QSO."""
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO filter_preferences (id, bands_json, modes_json)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    bands_json = excluded.bands_json,
+                    modes_json = excluded.modes_json
+                """,
+                (json.dumps(bands), json.dumps(modes)),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                spot.callsign,
-                spot.freq_hz,
-                spot.mode,
-                spot.band,
-                spot.timestamp,
-                spot.source,
-                spot.snr_db,
-                spot.comment,
-                spot.spotter,
-                spot.country,
-                spot.locator,
-                spot.bearing_deg,
-                spot.distance_km,
-            ),
-        )
-        self._conn.commit()
-
-    def insert_spots(self, spots: list[Spot]) -> None:
-        """Vloží více spotů v jediné transakci (jeden commit) místo
-        jednotlivého ``insert_spot()`` na spot -- při dávce několika stovek
-        až tisíc spotů z jednoho pollu (typicky PSKReporter, viz
-        aggregator.poll_once) to zásadně zkracuje čas do prvního zobrazení
-        GUI, protože ten poll běží synchronně před startem web serveru
-        (viz cli.py)."""
-        if not spots:
-            return
-        self._conn.executemany(
-            """
-            INSERT INTO spots (
-                callsign, freq_hz, mode, band, ts, source, snr_db, comment,
-                spotter, country, locator, bearing_deg, distance_km
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                (
-                    spot.callsign,
-                    spot.freq_hz,
-                    spot.mode,
-                    spot.band,
-                    spot.timestamp,
-                    spot.source,
-                    spot.snr_db,
-                    spot.comment,
-                    spot.spotter,
-                    spot.country,
-                    spot.locator,
-                    spot.bearing_deg,
-                    spot.distance_km,
-                )
-                for spot in spots
-            ],
-        )
-        self._conn.commit()
-
-    def recent_spots(self, max_age_seconds: float, now: float | None = None) -> list[Spot]:
-        now = time.time() if now is None else now
-        cutoff = now - max_age_seconds
-        rows = self._conn.execute(
-            "SELECT * FROM spots WHERE ts >= ? ORDER BY ts DESC", (cutoff,)
-        ).fetchall()
-        return [
-            Spot(
-                callsign=row["callsign"],
-                freq_hz=row["freq_hz"],
-                mode=row["mode"],
-                timestamp=row["ts"],
-                source=row["source"],
-                snr_db=row["snr_db"],
-                comment=row["comment"] or "",
-                spotter=row["spotter"] or "",
-                band=row["band"],
-                country=row["country"],
-                locator=row["locator"],
-                bearing_deg=row["bearing_deg"],
-                distance_km=row["distance_km"],
-            )
-            for row in rows
-        ]
-
-    def purge_older_than(self, max_age_seconds: float, now: float | None = None) -> int:
-        now = time.time() if now is None else now
-        cutoff = now - max_age_seconds
-        cur = self._conn.execute("DELETE FROM spots WHERE ts < ?", (cutoff,))
-        self._conn.commit()
-        if cur.rowcount and self.path != ":memory:":
-            # Uvolní stránky smazaných řádků zpět OS hned teď (viz
-            # _enable_incremental_vacuum) -- bez tohoto by DELETE jen
-            # naplnil interní freelist a soubor by na disku dál rostl i
-            # přes pravidelné čištění. sqlite3 stepuje "PRAGMA
-            # incremental_vacuum" po jedné uvolněné stránce na fetch --
-            # bez fetchall() by se `.execute()` zastavilo po první stránce
-            # a zbytek freelistu by zůstal neuvolněný.
-            self._conn.execute("PRAGMA incremental_vacuum").fetchall()
-            self._conn.commit()
-        return cur.rowcount
-
-    # -- worked DXCC cache -------------------------------------------------
-
-    def mark_worked(self, dxcc_name: str, ts: float | None = None) -> None:
-        ts = time.time() if ts is None else ts
-        self._conn.execute(
-            "INSERT OR IGNORE INTO worked_entities (dxcc_name, first_worked_ts) VALUES (?, ?)",
-            (dxcc_name, ts),
-        )
-        self._conn.commit()
-
-    def is_worked(self, dxcc_name: str) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM worked_entities WHERE dxcc_name = ?", (dxcc_name,)
-        ).fetchone()
-        return row is not None
-
-    def worked_entities(self) -> set[str]:
-        rows = self._conn.execute("SELECT dxcc_name FROM worked_entities").fetchall()
-        return {row["dxcc_name"] for row in rows}
-
-    # -- GUI filter preferences -------------------------------------------
-
-    def save_filter_preferences(self, bands: list[str], modes: list[str]) -> None:
-        """Atomicky zapamatuje poslední volbu předvolby módů/pásem."""
-        self._conn.execute(
-            """
-            INSERT INTO filter_preferences (id, bands_json, modes_json)
-            VALUES (1, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                bands_json = excluded.bands_json,
-                modes_json = excluded.modes_json
-            """,
-            (json.dumps(bands), json.dumps(modes)),
-        )
-        self._conn.commit()
+            if exclude_worked_qsos is not None:
+                self._write_exclude_worked_qsos_preference(exclude_worked_qsos)
 
     def load_filter_preferences(self) -> tuple[list[str], list[str]] | None:
         """Vrátí poslední GUI filtry, nebo ``None`` před první volbou."""
@@ -326,27 +143,27 @@ class Database:
         enabled: bool,
         hold: bool,
         min_hold_seconds: float,
-        min_score_delta: float,
-        min_score: int,
+        min_reliability_delta: float,
+        min_reliability: int,
     ) -> None:
         """Atomicky zapamatuje poslední hodnoty formuláře AUTO TUNE (viz
         web/server.py POST /api/autotune), aby se po restartu obnovilo
         stejné nastavení, ne výchozí hodnoty z config.yaml."""
-        self._conn.execute(
-            """
-            INSERT INTO autotune_preferences
-                (id, enabled, hold, min_hold_seconds, min_score_delta, min_score)
-            VALUES (1, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                enabled = excluded.enabled,
-                hold = excluded.hold,
-                min_hold_seconds = excluded.min_hold_seconds,
-                min_score_delta = excluded.min_score_delta,
-                min_score = excluded.min_score
-            """,
-            (int(enabled), int(hold), min_hold_seconds, min_score_delta, min_score),
-        )
-        self._conn.commit()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO autotune_preferences
+                    (id, enabled, hold, min_hold_seconds, min_score_delta, min_score)
+                VALUES (1, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    hold = excluded.hold,
+                    min_hold_seconds = excluded.min_hold_seconds,
+                    min_score_delta = excluded.min_score_delta,
+                    min_score = excluded.min_score
+                """,
+                (int(enabled), int(hold), min_hold_seconds, min_reliability_delta, min_reliability),
+            )
 
     def load_autotune_preferences(self) -> dict[str, object] | None:
         """Vrátí poslední uložené AUTO TUNE nastavení, nebo ``None`` před
@@ -361,8 +178,8 @@ class Database:
             "enabled": bool(row["enabled"]),
             "hold": bool(row["hold"]),
             "min_hold_seconds": row["min_hold_seconds"],
-            "min_score_delta": row["min_score_delta"],
-            "min_score": row["min_score"],
+            "min_reliability_delta": row["min_score_delta"],
+            "min_reliability": row["min_score"],
         }
 
     # -- GUI Log4OM2 "skrýt odbavené" filtr ----------------------------------
@@ -370,6 +187,10 @@ class Database:
     def save_exclude_worked_qsos_preference(self, enabled: bool) -> None:
         """Atomicky zapamatuje poslední stav přepínače "Skrýt přesná QSO
         potvrzená v Log4OM2" (viz web/server.py POST /api/filters)."""
+        with self._conn:
+            self._write_exclude_worked_qsos_preference(enabled)
+
+    def _write_exclude_worked_qsos_preference(self, enabled: bool) -> None:
         self._conn.execute(
             """
             INSERT INTO log4om_filter_preference (id, exclude_worked_qsos)
@@ -378,7 +199,6 @@ class Database:
             """,
             (int(enabled),),
         )
-        self._conn.commit()
 
     def load_exclude_worked_qsos_preference(self) -> bool | None:
         """Vrátí poslední uložený stav přepínače, nebo ``None`` před první
@@ -397,44 +217,22 @@ class Database:
         callsign: str,
         freq_hz: int,
         mode: str,
-        score: int | None,
         reason: str,
         ts: float | None = None,
     ) -> None:
         ts = time.time() if ts is None else ts
         self._conn.execute(
             """
-            INSERT INTO autotune_log (ts, callsign, freq_hz, mode, score, reason)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO autotune_log (ts, callsign, freq_hz, mode, reason)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (ts, callsign, freq_hz, mode, score, reason),
+            (ts, callsign, freq_hz, mode, reason),
         )
         self._conn.commit()
 
     def autotune_history(self, limit: int = 50) -> list[sqlite3.Row]:
         return self._conn.execute(
             "SELECT * FROM autotune_log ORDER BY ts DESC LIMIT ?", (limit,)
-        ).fetchall()
-
-    # -- band-opening notifikace ------------------------------------------
-
-    def log_band_opening(
-        self, band: str, station_count: int, ts: float | None = None, reason: str = ""
-    ) -> None:
-        ts = time.time() if ts is None else ts
-        self._conn.execute(
-            "INSERT INTO band_openings (ts, band, station_count, reason) VALUES (?, ?, ?, ?)",
-            (ts, band, station_count, reason),
-        )
-        self._conn.commit()
-
-    def recent_band_openings(self, limit: int | None = 50) -> list[sqlite3.Row]:
-        if limit is None:
-            return self._conn.execute(
-                "SELECT * FROM band_openings ORDER BY ts DESC"
-            ).fetchall()
-        return self._conn.execute(
-            "SELECT * FROM band_openings ORDER BY ts DESC LIMIT ?", (limit,)
         ).fetchall()
 
     # -- operátorem potvrzená historie QSO -------------------------------
@@ -474,16 +272,14 @@ class Database:
     #: Všechny tabulky s daty, které `clear_all_data()` maže. Soubor,
     #: schéma (`SCHEMA` výše) a config.yaml zůstávají nedotčené -- mažou
     #: se jen řádky.
-    DATA_TABLES = (
-        "spots",
-        "worked_entities",
-        "autotune_log",
-        "band_openings",
-        "qso_history",
+    RUNTIME_DATA_TABLES = ("autotune_log", "qso_history")
+    DATA_TABLES = RUNTIME_DATA_TABLES + (
         "filter_preferences",
         "autotune_preferences",
         "log4om_filter_preference",
     )
+
+    LEGACY_DATA_TABLES = ("spots", "worked_entities", "band_openings")
 
     def clear_all_data(self) -> dict[str, int]:
         """Smaže veškerý obsah databáze (spoty, AUTO TUNE log, band-opening
@@ -496,10 +292,23 @@ class Database:
         vyhodí ``RuntimeError`` a transakci vrátí zpět, aby volající nikdy
         nepokračoval s neověřeným nebo částečně vyčištěným stavem.
         """
+        return self._clear_data(self.DATA_TABLES)
+
+    def clear_runtime_data(self) -> dict[str, int]:
+        """Smaže historii a provozní cache a zachová uživatelské předvolby."""
+        return self._clear_data(self.RUNTIME_DATA_TABLES)
+
+    def _clear_data(self, data_tables: tuple[str, ...]) -> dict[str, int]:
         try:
+            existing = {
+                row[0] for row in self._conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            }
+            tables = data_tables + tuple(
+                table for table in self.LEGACY_DATA_TABLES if table in existing
+            )
             removed = {
                 table: self._conn.execute(f"DELETE FROM {table}").rowcount
-                for table in self.DATA_TABLES
+                for table in tables
             }
             self._conn.commit()
         except Exception as exc:
@@ -517,7 +326,7 @@ class Database:
 
         not_empty = {
             table: count
-            for table in self.DATA_TABLES
+            for table in tables
             if (count := self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
         }
         if not_empty:
@@ -528,7 +337,7 @@ class Database:
             )
 
         if self.path != ":memory:":
-            # Stejný důvod jako u purge_older_than výše -- bez incremental
+            # Bez incremental
             # vacuum by DELETE jen naplnil freelist a soubor na disku by si
             # držel starou velikost i po úplném vyčištění obsahu.
             try:

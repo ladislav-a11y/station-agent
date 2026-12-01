@@ -17,33 +17,37 @@ from unittest import mock
 import urllib.error
 import urllib.request
 
-from station_agent.adapters.mock import MockAdapter
-from station_agent.aggregator import Aggregator
+from station_agent.adapters.log4om_grid import GridSnapshot
 from station_agent.app_state import AppState, PollingLoop
-from station_agent.config import AppConfig, NotificationsConfig, WebConfig
+from station_agent.cli import build_app_state
+from station_agent.config import AppConfig, DatabaseConfig, WebConfig
 from station_agent.db import Database
 from station_agent.log4om import Log4OMBridge
 from station_agent.log4om_lookup import QSOVerificationResult, QSOVerificationStatus
-from station_agent.models import RigState
-from station_agent.notifications import BandOpeningTracker
+from station_agent.models import Candidate, RigState
 from station_agent.propagation import PropagationContext
 from station_agent.rig.mock_rig import MockRig
-from station_agent.scoring import DEFAULT_WEIGHTS, ScoringConfig
 from station_agent.web import server as server_module
 from station_agent.web.server import create_server
 
 
-def build_test_app_state(
-    port: int = 0, scoring_cfg: ScoringConfig | None = None, log4om_bridge=None
-) -> AppState:
-    config = AppConfig()
-    config.web = WebConfig(host="127.0.0.1", port=port)
-    db = Database(":memory:")
-    rig = MockRig()
-    if scoring_cfg is None:
-        scoring_cfg = ScoringConfig(weights=dict(DEFAULT_WEIGHTS), spot_max_age_minutes=15)
-    aggregator = Aggregator([MockAdapter()], db, scoring_cfg, qth_latlon=(50.0755, 14.4378))
-    return AppState(config, db, rig, aggregator, log4om_bridge=log4om_bridge)
+class FixtureGridSource:
+    name = "log4om"
+
+    def fetch(self):
+        now = time.time()
+        return GridSnapshot((
+            Candidate("ZS6DEF", 7_030_000, "CW", "40m", now, "South Africa", 100, 146, reporter="G4XYZ"),
+            Candidate("JA1XYZ", 14_195_000, "SSB", "20m", now, "Japan", 95, 38, reporter="OK1KT"),
+            Candidate("VK3ABC", 21_074_000, "FT8", "15m", now, "Australia", 94, 77, reporter="DL2ABC"),
+        ), status="ok")
+
+
+def build_test_app_state(port: int = 0, log4om_bridge=None, db_path=":memory:") -> AppState:
+    config = AppConfig(web=WebConfig(host="127.0.0.1", port=port))
+    state = AppState(config, Database(db_path), MockRig(), FixtureGridSource(), log4om_bridge=log4om_bridge)
+    state.refresh_candidates()
+    return state
 
 
 class WebApiTests(unittest.TestCase):
@@ -101,21 +105,107 @@ class WebApiTests(unittest.TestCase):
         self.assertIn("javascript", content_type)
         self.assertIn(b"StationAutotuneControls", body)
 
-        status, content_type, body = self._get("/selected_score.js")
-        self.assertEqual(status, 200)
-        self.assertIn("javascript", content_type)
-        self.assertIn(b"StationSelectedScore", body)
-
         status, content_type, _ = self._get("/style.css")
         self.assertEqual(status, 200)
         self.assertIn("css", content_type)
 
-    def test_connection_potential_is_labeled_as_index_not_probability(self):
+    def test_candidate_table_shows_log4om_columns(self):
         _, _, html = self._get("/")
         _, _, script = self._get("/app.js")
-        self.assertIn("Teoretický index spojení", html.decode("utf-8"))
-        self.assertIn("c.connection_potential", script.decode("utf-8"))
-        self.assertIn("není pravděpodobnost", script.decode("utf-8"))
+        page = html.decode("utf-8")
+        javascript = script.decode("utf-8")
+        self.assertNotIn("Priorita / spojení", page)
+        self.assertNotIn("c.connection_potential", javascript)
+        self.assertNotIn("Důvody skóre", javascript)
+        self.assertIn("<th>Reporter</th>", page)
+        self.assertIn("Min. Reliability (%)", page)
+        self.assertIn("Min. zlepšení Reliability (p. b.)", page)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the table sort regression")
+    def test_reliability_column_sorts_displayed_rows_only(self):
+        _, _, html = self._get("/")
+        page = html.decode("utf-8")
+        self.assertIn('aria-sort="descending"', page)
+        self.assertIn('>Reliability<span aria-hidden="true"></span></button>', page)
+        script_path = Path(server_module.STATIC_DIR) / "app.js"
+        scenario = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const elements = new Map();
+function element() {
+  return {
+    handlers: {},
+    classList: { add() {}, remove() {} },
+    addEventListener(name, handler) { this.handlers[name] = handler; },
+    querySelector() { return element(); },
+  };
+}
+const document = {
+  getElementById(id) {
+    if (id === "app-header") return null;
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  },
+  createElement: element,
+};
+const tbody = document.getElementById("candidates-body");
+Object.defineProperty(tbody, "innerHTML", { set() { tbody.rows = []; } });
+tbody.appendChild = (row) => tbody.rows.push(row);
+const sort = document.getElementById("reliability-sort");
+sort.parentElement = { setAttribute(name, value) { this[name] = value; } };
+const context = vm.createContext({
+  document,
+  window: element(),
+  StationAutotuneControls: { bind() {} },
+  fetch: () => new Promise(() => {}),
+  setInterval() {},
+});
+vm.runInContext(fs.readFileSync(process.argv[1], "utf8"), context);
+vm.runInContext(`
+  state.candidates = [
+    ["UNKNOWN", null, 200],
+    ["LOW", 50, 200],
+    ["MIDOLD", 75, 100],
+    ["MIDNEWEST", 75, 300],
+    ["MIDNEW", 75, 100.01],
+    ["HIGH", 94, 90],
+  ].map(([callsign, reliability_pct, last_seen]) => ({
+    callsign, reliability_pct, last_seen,
+    band: "20m", mode: "SSB", freq_hz: 14195000, freq_mhz: 14.195,
+    age_seconds: 0,
+  }));
+  renderCandidates();
+`, context);
+const rows = () => tbody.rows.filter((row) => row.className === "candidate-row");
+const callsigns = () => rows().map((row) => row.innerHTML.match(/<strong>(.*?)<\/strong>/)[1]);
+assert.deepEqual(callsigns(), ["HIGH", "MIDNEWEST", "MIDNEW", "MIDOLD", "LOW", "UNKNOWN"]);
+assert.match(rows()[0].innerHTML, /reliability-high">94%/);
+assert.match(rows()[1].innerHTML, /reliability-mid">75%/);
+assert.match(rows()[4].innerHTML, /reliability-low">50%/);
+assert.match(rows()[5].innerHTML, /reliability-badge ">\?/);
+sort.handlers.click({ currentTarget: sort });
+assert.equal(sort.parentElement["aria-sort"], "ascending");
+assert.deepEqual(callsigns(), ["LOW", "MIDNEWEST", "MIDNEW", "MIDOLD", "HIGH", "UNKNOWN"]);
+assert.equal(
+  vm.runInContext('state.candidates.map(c => c.callsign).join(",")', context),
+  "UNKNOWN,LOW,MIDOLD,MIDNEWEST,MIDNEW,HIGH",
+);
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", scenario, str(script_path)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the filter refresh regression")
+    def test_filter_controls_resync_after_restart_and_ignore_stale_status_while_posting(self):
+        result = subprocess.run(
+            [shutil.which("node"), str(Path(__file__).with_name("filter_status_scenario.js")),
+             str(server_module.STATIC_DIR / "app.js")],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_gui_has_visible_shutdown_button_wired_to_shutdown_endpoint(self):
         _, _, html = self._get("/")
@@ -129,7 +219,7 @@ class WebApiTests(unittest.TestCase):
         self.assertIn('fetch("/api/shutdown"', script)
         self.assertIn("window.confirm(", script)
 
-    def test_autotune_and_hold_use_labels_with_ok_controls_and_reset_manual_selection(self):
+    def test_autotune_and_hold_use_labeled_controls(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
         self.assertIn('<span class="autotune-mode-name">AUTO TUNE</span>', page)
@@ -145,12 +235,11 @@ class WebApiTests(unittest.TestCase):
     def test_gui_clarity_layout_uses_disclosures_and_explicit_action_labels(self):
         """Regrese k přehlednosti GUI (viz AUDIT_ITERATION_1.md): legenda a
         propagační výhled jsou schované za <details>, ne trvale zabírají
-        místo v hlavním pracovním toku; AUTO TUNE/HOLD tlačítka a akce nad
-        kandidáty mají popisné texty místo generického "OK"/"NALADIT"."""
+        místo v hlavním pracovním toku. Tlačítka mají popisné texty."""
         _, _, html = self._get("/")
         page = html.decode("utf-8")
 
-        # Legenda stavu zdrojů/skóre je collapsible, ne trvalý panel.
+        # Legenda stavu zdrojů je v rozbalovacím panelu.
         self.assertIn('<details class="panel legend">', page)
         self.assertIn("Nápověda k barvám a stavům", page)
 
@@ -159,15 +248,11 @@ class WebApiTests(unittest.TestCase):
         self.assertIn('<details class="sources-detail">', page)
 
         # Propagační rozpad po pásmech je schovaný za "Zobrazit výhled pásem".
-        self.assertIn('<details class="propagation-outlook">', page)
-        self.assertIn("Zobrazit výhled pásem", page)
 
         # AUTO TUNE prahové hodnoty jsou v rozbalovacím bloku "Nastavení ladění".
         self.assertIn('<details class="autotune-settings">', page)
         self.assertIn("Nastavení ladění", page)
 
-        # Akce nad kandidáty mají popisné texty, ne technický žargon.
-        self.assertIn("Naladit přijímač", page)
         self.assertIn("Zapsat do místní historie", page)
         self.assertIn('title="Neukládá QSO do Log4OM2"', page)
 
@@ -176,9 +261,6 @@ class WebApiTests(unittest.TestCase):
 
         _, _, javascript = self._get("/app.js")
         script = javascript.decode("utf-8")
-        self.assertIn("function friendlySourceName(name)", script)
-        self.assertIn('"Reverse Beacon Network"', script)
-        self.assertIn('"PSK Reporter"', script)
 
     def test_gui_layout_puts_candidates_first_and_supporting_panels_last(self):
         """Pořadí ploch podle pracovní priority (AUDIT_ITERATION_1.md §3):
@@ -192,8 +274,6 @@ class WebApiTests(unittest.TestCase):
             page.index('class="panel candidates-panel"'),
             page.index('class="panel filters"'),
             page.index('class="panel autotune"'),
-            page.index('class="panel propagation-panel"'),
-            page.index('class="panel notifications-panel"'),
             page.index('class="panel history-panel"'),
             page.index('class="panel legend"'),
         ]
@@ -235,8 +315,6 @@ class WebApiTests(unittest.TestCase):
         candidates = stylesheet[stylesheet.index("#candidates-table {"):]
         self.assertIn("table-layout: fixed", candidates)
         self.assertIn("overflow-wrap: break-word", candidates)
-        detail_toggle = stylesheet[stylesheet.index(".detail-toggle {"):]
-        self.assertIn("white-space: normal", detail_toggle)
         # Skryté nastavení ladění se po rozbalení musí vejít do rámečku AUTO TUNE.
         autotune_form = stylesheet[stylesheet.index("#autotune-form {"):]
         self.assertIn("flex-wrap: wrap", autotune_form)
@@ -258,7 +336,7 @@ class WebApiTests(unittest.TestCase):
         """DoD layout ověření:
         1. Oblast kandidátů (.candidates-panel, #candidates-table) se vejde
            do svého rámečku i při mnoha providerech a všech zvolených módech:
-           globální box-sizing: border-box, max-width: 100%, overflow-x: auto,
+           globální box-sizing: border-box, max-width: 100%,
            table-layout: fixed, buňky s overflow-wrap: break-word a word-break: break-word.
         2. Zobrazené skryté nastavení (.autotune-settings, #autotune-form) se
            vejde do rámečku AUTO TUNE: flex-wrap: wrap, max-width: 100% na
@@ -277,7 +355,6 @@ class WebApiTests(unittest.TestCase):
         # Rámeček kandidátů
         panel_rule = stylesheet[stylesheet.index(".candidates-panel {"):stylesheet.index("}", stylesheet.index(".candidates-panel {"))]
         self.assertIn("max-width: 100%", panel_rule)
-        self.assertIn("overflow-x: auto", panel_rule)
         self.assertIn("min-width: 0", panel_rule)
 
         table_rule = stylesheet[stylesheet.index("#candidates-table {"):stylesheet.index("}", stylesheet.index("#candidates-table {"))]
@@ -300,29 +377,18 @@ class WebApiTests(unittest.TestCase):
         input_rule = stylesheet[stylesheet.index("#autotune-form input {"):stylesheet.index("}", stylesheet.index("#autotune-form input {"))]
         self.assertIn("max-width: 100%", input_rule)
 
-    def test_gui_candidate_actions_use_selection_bar_and_explicit_detail_control(self):
-        """Kandidáti (AUDIT_ITERATION_1.md §4): pevný pruh "Vybraný kandidát:
-        žádný" / "Vybraný: CALL · frekvence · mód", primární akce Naladit
-        přijímač, sekundární Zapsat do místní historie s popiskem, detail
-        skóre přes tlačítko v řádku (ne poklepáním) a zkrácené názvy zdrojů
-        v buňce s plným seznamem v tooltipu."""
+    def test_gui_candidate_actions_use_row_buttons_and_mark_corrected_modes(self):
         _, _, html = self._get("/")
         page = html.decode("utf-8")
-        self.assertIn('<div class="selection-bar">', page)
-        self.assertIn("Vybraný kandidát: žádný", page)
-        self.assertIn("neukládá QSO do Log4OM2", page)
-        self.assertIn('<th title="Rozpad skóre a Log4OM2 reliabilita spotu">Detail</th>', page)
+        self.assertIn('<th scope="col">Ladění</th>', page)
+        self.assertNotIn('id="tune-button"', page)
+        self.assertNotIn("Důvody skóre", page)
 
         _, _, javascript = self._get("/app.js")
         script = javascript.decode("utf-8")
-        self.assertIn('selectedEl.textContent = "Vybraný kandidát: žádný"', script)
-        self.assertIn("Vybraný: <strong>${state.selected.callsign}</strong>", script)
-        self.assertIn('class="detail-toggle"', script)
-        self.assertIn("Důvody skóre", script)
-        self.assertIn("function toggleCandidateDetail(c)", script)
-        self.assertIn("ev.stopPropagation()", script)
-        self.assertIn("function shortSourceName(name)", script)
-        self.assertIn('title="Zdroje: ${sourcesFull}">${sourcesShort}', script)
+        self.assertIn('tuneButton.addEventListener("click", () => tuneCandidate(c))', script)
+        self.assertIn('title="mód opraven podle frekvence"', script)
+        self.assertNotIn("Důvody skóre", script)
 
     def test_gui_status_indicators_combine_icon_and_text(self):
         """Stavové indikace (AUDIT_ITERATION_1.md §5): ikona + text + barva
@@ -332,33 +398,11 @@ class WebApiTests(unittest.TestCase):
         _, _, javascript = self._get("/app.js")
         script = javascript.decode("utf-8")
         self.assertIn('ok: "● V pořádku"', script)
-        self.assertIn('pending: "◌ Inicializuji"', script)
-        self.assertIn('backoff: "◐ Opakuji"', script)
-        self.assertIn('error: "! Vyžaduje pozornost"', script)
-        self.assertIn("function sourceStatusLabel(s)", script)
-        self.assertIn('class="source-error-note"', script)
+        self.assertIn('pending: "◌ Načítám tabulku"', script)
+        self.assertIn('error: "! Tabulka nedostupná"', script)
         self.assertIn('"Poslední naladění"', script)
         self.assertIn('"Proč se nyní neladí"', script)
-        self.assertIn("function propagationVerdict(quality)", script)
-        self.assertIn("state.rig.band", script)
-        self.assertIn("Podmínky (${currentBand}): ${verdict}", script)
 
-    def test_status_rig_exposes_band_for_propagation_summary(self):
-        """/api/status rig nese odvozené `band` (bandplan.freq_to_band), aby
-        GUI vybralo pásmo pro souhrn propagace bez vlastního bandplanu."""
-        self.app_state.current_rig_state = RigState(
-            freq_hz=14_074_000, mode="FT8", tuned_at=1000.0, callsign="DX1AA",
-        )
-        try:
-            rig = json.loads(self._get("/api/status")[2])["rig"]
-            self.assertEqual(rig["band"], "20m")
-            self.app_state.current_rig_state = RigState(
-                freq_hz=70_100_000, mode="SSB", tuned_at=1000.0, callsign=None,
-            )
-            rig = json.loads(self._get("/api/status")[2])["rig"]
-            self.assertIsNone(rig["band"])
-        finally:
-            self.app_state.current_rig_state = None
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the browser click regression")
     def test_autotune_ok_controls_execute_runtime_click_handlers(self):
@@ -370,17 +414,20 @@ const document = { getElementById(id) { return {
   addEventListener(event, callback) { listeners[id + ":" + event] = callback; }
 }; }};
 const calls = [];
+let hold = false;
 controls.bind({
   document,
-  clearCandidateSelection() { calls.push(["clear"]); },
+  isHoldActive() { return hold; },
   updateAutotune(payload) { calls.push(["update", payload]); }
 });
 listeners["at-enabled-ok:click"]();
 listeners["at-hold-ok:click"]();
+hold = true;
+listeners["at-hold-ok:click"]();
 const expected = [
-  ["clear"],
   ["update", {enabled: true, hold: false}],
-  ["update", {enabled: false, hold: true}]
+  ["update", {enabled: false, hold: true}],
+  ["update", {hold: false}]
 ];
 if (JSON.stringify(calls) !== JSON.stringify(expected)) {
   throw new Error("Unexpected click effects: " + JSON.stringify(calls));
@@ -395,176 +442,6 @@ if (JSON.stringify(calls) !== JSON.stringify(expected)) {
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
-    def test_gui_header_wires_selected_candidate_score_indicator(self):
-        """Horní indikátor skóre vybraného kandidáta musí být v headeru,
-        ve výchozím stavu skrytý, a musí čerpat ze stejných zdrojů dat jako
-        zbytek GUI: renderSelectedScore() se volá z renderRigStatus() (každý
-        refresh /api/status -> rig.score naladěné stanice, které backend
-        průběžně přepočítává) i z renderCandidates() (každý refresh
-        /api/candidates i změna výběru v tabulce) a hodnotu rozhoduje
-        StationSelectedScore.resolveHeader nad state.rig/state.autotune +
-        state.selected/state.candidates -- žádný duplicitní výpočet skóre."""
-        _, _, html = self._get("/")
-        page = html.decode("utf-8")
-        header = page[page.index("<header"):page.index("</header>")]
-        self.assertIn('id="selected-score-status"', header)
-        self.assertIn('class="selected-score-status" hidden', header)
-        self.assertLess(
-            page.index('<script src="/selected_score.js"></script>'),
-            page.index('<script src="/app.js"></script>'),
-        )
-
-        _, _, javascript = self._get("/app.js")
-        script = javascript.decode("utf-8")
-        self.assertIn("function renderSelectedScore()", script)
-        self.assertIn("StationSelectedScore.resolveHeader({", script)
-        for source in ("rig: state.rig", "autotune: state.autotune", "selected: state.selected", "candidates: state.candidates"):
-            self.assertIn(source, script)
-        self.assertIn("el.hidden = entries.length === 0", script)
-        render_candidates = script[script.index("function renderCandidates()"):script.index("async function postFilters()")]
-        self.assertIn("renderSelectedScore();", render_candidates)
-        render_rig_status = script[script.index("function renderRigStatus("):script.index("function renderPropagation(")]
-        self.assertIn("state.rig = rig || null", render_rig_status)
-        self.assertIn("state.autotune = status.autotune || null", render_rig_status)
-        self.assertIn("renderSelectedScore();", render_rig_status)
-        # renderRigStatus se volá po každé odpovědi se stavem: pravidelný
-        # refresh, NALADIT i změna režimu AUTO TUNE/HOLD.
-        self.assertGreaterEqual(script.count("renderRigStatus(status)"), 3)
-
-        _, _, css = self._get("/style.css")
-        self.assertIn(".selected-score-status[hidden]", css.decode("utf-8"))
-
-    def test_status_rig_exposes_continuously_recomputed_score_for_header(self):
-        """/api/status musí u naladěné stanice nést `rig.callsign` a
-        `rig.score` -- hodnotu, kterou app_state._sync_current_score
-        přepočítává při každé obnově kandidátů a kterou horní indikátor GUI
-        zobrazuje bez vlastního výpočtu."""
-        state = self.app_state
-        cfg = state.autotune_engine.cfg
-        saved = (state.current_rig_state, state._current_candidate, cfg.enabled, cfg.hold)
-        try:
-            candidates = state.refresh_candidates()
-            candidate = next(c for c in candidates if c.score is not None)
-            state.manual_tune(candidate.callsign, candidate.freq_hz, candidate.mode)
-
-            status = json.loads(self._get("/api/status")[2])
-            self.assertEqual(status["rig"]["callsign"], candidate.callsign)
-            self.assertEqual(status["rig"]["score"], candidate.score.total)
-            self.assertFalse(status["autotune"]["enabled"])
-
-            state.refresh_candidates()
-            refreshed = json.loads(self._get("/api/status")[2])
-            match = next(
-                c for c in state.latest_candidates
-                if c.callsign == candidate.callsign and c.freq_hz == candidate.freq_hz and c.mode == candidate.mode
-            )
-            self.assertEqual(refreshed["rig"]["score"], match.score.total)
-        finally:
-            state.current_rig_state, state._current_candidate, cfg.enabled, cfg.hold = saved
-
-    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the selected score regression")
-    def test_selected_score_indicator_resolves_runtime_values(self):
-        """Rozhodovací logika horního indikátoru: bez výběru null (skrytý),
-        s výběrem průběžné score.total téhož kandidáta z aktuálního seznamu
-        (po refreshi se hodnota mění), bez skóre jen callsign, po zrušení
-        výběru opět null."""
-        module_path = Path(server_module.STATIC_DIR) / "selected_score.js"
-        scenario = r'''
-const selectedScore = require(process.argv[1]);
-const sameKey = (a, b) => !!a && !!b && a.callsign === b.callsign && a.freq_hz === b.freq_hz && a.mode === b.mode;
-const selected = { callsign: "DX1AA", freq_hz: 14195000, mode: "SSB" };
-const other = { callsign: "DX2BB", freq_hz: 7100000, mode: "CW", score: { total: 99 } };
-const results = [
-  selectedScore.resolve(null, [other, { ...selected, score: { total: 73 } }], sameKey),
-  selectedScore.resolve(selected, [other, { ...selected, score: { total: 73 } }], sameKey),
-  selectedScore.resolve(selected, [other, { ...selected, score: { total: 81 } }], sameKey),
-  selectedScore.resolve(selected, [other, { ...selected, score: null }], sameKey),
-  selectedScore.resolve(selected, [other, { ...selected, freq_hz: 14200000, score: { total: 50 } }], sameKey),
-  selectedScore.resolve(null, [], sameKey),
-];
-const expected = [
-  null,
-  { callsign: "DX1AA", scoreTotal: 73 },
-  { callsign: "DX1AA", scoreTotal: 81 },
-  { callsign: "DX1AA", scoreTotal: null },
-  { callsign: "DX1AA", scoreTotal: null },
-  null,
-];
-if (JSON.stringify(results) !== JSON.stringify(expected)) {
-  throw new Error("Unexpected selected score results: " + JSON.stringify(results));
-}
-'''
-        completed = subprocess.run(
-            [shutil.which("node"), "-e", scenario, str(module_path)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-
-    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the selected score regression")
-    def test_header_indicator_follows_autotune_selected_station(self):
-        """Kandidát vybraný AUTO TUNE (rig.callsign z /api/status) se v
-        headeru zobrazuje s průběžně přepočítávaným rig.score: bez naladěné
-        stanice (rig null / bez callsignu) prázdno -> skrytý; po naladění
-        AUTO TUNE položka "tuned" s autotune=true; po refreshi status se
-        hodnota skóre mění; po ručním NALADIT (AUTO TUNE vypnuto) stejná
-        položka s autotune=false; ručně označený kandidát se přidává jako
-        druhá položka, ale je-li totožný s naladěnou stanicí, nezdvojuje se;
-        po zrušení označení zůstane jen naladěná stanice."""
-        module_path = Path(server_module.STATIC_DIR) / "selected_score.js"
-        scenario = r'''
-const selectedScore = require(process.argv[1]);
-const sameKey = (a, b) => !!a && !!b && a.callsign === b.callsign && a.freq_hz === b.freq_hz && a.mode === b.mode;
-const tunedRig = { callsign: "DX1AA", freq_hz: 14195000, mode: "SSB", score: 73 };
-const hardwareOnlyRig = { callsign: null, freq_hz: 14195000, mode: "SSB", score: null };
-const other = { callsign: "DX2BB", freq_hz: 7100000, mode: "CW" };
-const candidates = [
-  { ...other, score: { total: 99 } },
-  { callsign: "DX1AA", freq_hz: 14195000, mode: "SSB", score: { total: 73 } },
-];
-const on = { enabled: true, hold: false };
-const off = { enabled: false, hold: true };
-const results = [
-  selectedScore.resolveHeader({ rig: null, autotune: on, selected: null, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: hardwareOnlyRig, autotune: on, selected: null, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: tunedRig, autotune: on, selected: null, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: { ...tunedRig, score: 81 }, autotune: on, selected: null, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: { ...tunedRig, score: null }, autotune: on, selected: null, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: tunedRig, autotune: off, selected: null, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: tunedRig, autotune: off, selected: other, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: tunedRig, autotune: off, selected: { callsign: "DX1AA", freq_hz: 14195000, mode: "SSB" }, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: null, autotune: off, selected: other, candidates, sameCandidateKey: sameKey }),
-  selectedScore.resolveHeader({ rig: null, autotune: null, selected: null, candidates: [], sameCandidateKey: sameKey }),
-];
-const expected = [
-  [],
-  [],
-  [{ kind: "tuned", callsign: "DX1AA", scoreTotal: 73, autotune: true }],
-  [{ kind: "tuned", callsign: "DX1AA", scoreTotal: 81, autotune: true }],
-  [{ kind: "tuned", callsign: "DX1AA", scoreTotal: null, autotune: true }],
-  [{ kind: "tuned", callsign: "DX1AA", scoreTotal: 73, autotune: false }],
-  [
-    { kind: "tuned", callsign: "DX1AA", scoreTotal: 73, autotune: false },
-    { kind: "selected", callsign: "DX2BB", scoreTotal: 99 },
-  ],
-  [{ kind: "tuned", callsign: "DX1AA", scoreTotal: 73, autotune: false }],
-  [{ kind: "selected", callsign: "DX2BB", scoreTotal: 99 }],
-  [],
-];
-if (JSON.stringify(results) !== JSON.stringify(expected)) {
-  throw new Error("Unexpected header entries: " + JSON.stringify(results));
-}
-'''
-        completed = subprocess.run(
-            [shutil.which("node"), "-e", scenario, str(module_path)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_gui_shows_distinct_text_for_each_autotune_hold_visibility_state(self):
         """Viditelnost stavu v GUI: rocker přepínač sám o sobě nerozliší
@@ -581,7 +458,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         # Totéž se zrcadlí do karty AUTO TUNE v hlavičce.
         self.assertIn('getElementById("autotune-status")', script)
 
-    def test_candidates_endpoint_returns_scored_candidates(self):
+    def test_candidates_endpoint_returns_grid_fields(self):
         status, content_type, body = self._get("/api/candidates")
         self.assertEqual(status, 200)
         data = json.loads(body)
@@ -590,14 +467,15 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         first = data["candidates"][0]
         for key in (
             "callsign", "freq_hz", "mode", "band", "country",
-            "dxcc", "bearing_deg", "distance_km", "age_seconds",
-            "confirming_sources", "score",
+            "bearing_deg", "age_seconds", "reliability_pct", "mode_corrected", "reporter", "note",
         ):
             self.assertIn(key, first)
         self.assertNotIn("locator", first)
         self.assertNotIn("locator_source", first)
         self.assertNotIn("locator_reason", first)
-        self.assertIn("reasons", first["score"])
+        self.assertNotIn("score", first)
+        self.assertNotIn("ranking", first)
+        self.assertNotIn("distance_km", first)
 
     def test_status_endpoint_reports_bands_modes_and_autotune(self):
         status, _, body = self._get("/api/status")
@@ -606,7 +484,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertEqual(data["bands"], self.app_state.config.bands)
         self.assertEqual(data["modes"], self.app_state.config.modes)
         self.assertIn("autotune", data)
-        self.assertIn("min_score", data)
+        self.assertIn("min_reliability", data["autotune"])
         self.assertEqual(data["rig_mode"], "mock")
 
     def test_status_endpoint_reports_source_status(self):
@@ -615,12 +493,9 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertEqual(status, 200)
         data = json.loads(body)
         self.assertIn("sources", data)
-        names = [s["name"] for s in data["sources"]]
-        self.assertIn("mock", names)
-        mock_status = next(s for s in data["sources"] if s["name"] == "mock")
-        for key in ("status", "last_error", "last_success_age_seconds", "backoff_remaining_seconds", "cached_spot_count"):
-            self.assertIn(key, mock_status)
-        self.assertEqual(mock_status["status"], "ok")
+        self.assertEqual(data["sources"], [
+            {"name": "log4om", "status": "ok", "last_error": None},
+        ])
 
     def test_status_endpoint_reports_presets(self):
         status, _, body = self._get("/api/status")
@@ -632,11 +507,11 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
             for key in ("key", "label", "bands", "modes"):
                 self.assertIn(key, preset)
 
-    def test_status_endpoint_reports_bearing_distance_country_for_tuned_rig(self):
-        """Bearing/vzdálenost/země musí být u rig live, ne jen u kandidátů."""
+    def test_status_endpoint_reports_bearing_and_country_for_tuned_rig(self):
+        """Bearing a země musí být u rig live, ne jen u kandidátů."""
         self.app_state.current_rig_state = RigState(
             freq_hz=14_195_000, mode="SSB", tuned_at=1000.0, callsign="DX1AA",
-            score=50, country="Testlandia", bearing_deg=123.4, distance_km=5678.0,
+            country="Testlandia", bearing_deg=123.4,
         )
         try:
             status, _, body = self._get("/api/status")
@@ -644,7 +519,6 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
             rig = json.loads(body)["rig"]
             self.assertEqual(rig["country"], "Testlandia")
             self.assertEqual(rig["bearing_deg"], 123.4)
-            self.assertEqual(rig["distance_km"], 5678.0)
         finally:
             self.app_state.current_rig_state = None
 
@@ -655,8 +529,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
     def test_status_and_gui_expose_current_kp_in_header_corner(self):
         context = PropagationContext(
             kp=4.0, solar_flux=130.0, observed_at=1_700_000_000.0,
-            source="NOAA fixture", qth_locator="JN79FG",
-            band_quality={"20m": 0.5}, explanation="fixture",
+            source="NOAA fixture", solar_wind_speed_km_s=326,
         )
 
         class FixturePropagationService:
@@ -669,20 +542,20 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertEqual(status, 200)
         propagation = json.loads(body)["propagation"]
         self.assertEqual(propagation["kp"], 4.0)
+        self.assertEqual(propagation["solar_wind_speed_km_s"], 326)
         self.assertTrue(propagation["verified"])
         self.assertEqual(propagation["status"], "verified")
 
         _, _, html = self._get("/")
         page = html.decode("utf-8")
         self.assertIn('id="propagation-status"', page)
-        self.assertIn('id="propagation-summary"', page)
-        self.assertIn('id="propagation-bands"', page)
         _, _, javascript = self._get("/app.js")
         script = javascript.decode("utf-8")
         self.assertIn("renderPropagation(status)", script)
         self.assertIn("`Kp: ${p.kp.toFixed(1)}", script)
         self.assertIn("p.solar_flux.toFixed(1)", script)
-        self.assertIn("Object.entries(p.band_quality || {})", script)
+        self.assertIn("p.solar_wind_speed_km_s == null", script)
+        self.assertIn(" · vítr ${wind}", script)
 
     def test_status_marks_failed_propagation_source_as_unverified(self):
         class FailedPropagationService:
@@ -699,42 +572,13 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertEqual(propagation["error"], "OSError: offline")
         self.assertIsNone(propagation["kp"])
         self.assertIsNone(propagation["solar_flux"])
-        self.assertEqual(propagation["band_quality"], {})
+        self.assertIsNone(propagation["solar_wind_speed_km_s"])
+        self.assertNotIn("band_quality", propagation)
 
-    def test_notifications_endpoint_reports_logged_band_openings(self):
-        self.app_state.band_opening_tracker = BandOpeningTracker(
-            NotificationsConfig(
-                enabled=True, min_distinct_stations=2,
-                cooldown_minutes=30.0, max_per_hour=10,
-            )
-        )
-        event = self.app_state.band_opening_tracker.check({"20m": 6}, now=1000.0)[0]
-        second = self.app_state.band_opening_tracker.check(
-            {"20m": 6, "40m": 4}, now=1010.0
-        )[0]
-
-        status, _, body = self._get("/api/notifications")
-        self.assertEqual(status, 200)
-        data = json.loads(body)
-        self.assertEqual(len(data["band_openings"]), 2)
-        entry = data["band_openings"][0]
-        self.assertEqual(entry["band"], second.band)
-        self.assertEqual(entry["station_count"], second.station_count)
-        self.assertEqual(entry["station_count_change"], 4)
-        self.assertEqual(entry["threshold"], 2)
-        self.assertIn("ts", entry)
-        self.assertEqual(data["band_openings"][1]["band"], event.band)
-
-    def test_gui_renders_every_logged_band_opening(self):
-        _, _, javascript = self._get("/app.js")
-        script = javascript.decode("utf-8")
-        self.assertIn("for (const event of data.band_openings)", script)
-        self.assertNotIn("data.band_openings[0]", script)
-        for required_field in (
-            "event.band", "event.ts", "event.station_count",
-            "event.station_count_change", "event.threshold", "event.reason",
-        ):
-            self.assertIn(required_field, script)
+    def test_band_opening_api_was_removed(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get("/api/notifications")
+        self.assertEqual(ctx.exception.code, 404)
 
     def test_qso_history_requires_explicit_post_and_preserves_bearing(self):
         self.app_state.refresh_candidates()
@@ -766,31 +610,31 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
 
     def test_post_autotune_updates_settings(self):
         status, data = self._post_json(
-            "/api/autotune", {"enabled": True, "min_score": 42, "min_hold_seconds": 30, "min_score_delta": 3}
+            "/api/autotune", {"enabled": True, "min_reliability": 42, "min_hold_seconds": 30, "min_reliability_delta": 3}
         )
         self.assertEqual(status, 200)
         self.assertTrue(data["autotune"]["enabled"])
-        self.assertEqual(data["min_score"], 42)
+        self.assertEqual(data["autotune"]["min_reliability"], 42)
 
         _, _, body = self._get("/api/status")
         refreshed = json.loads(body)
         self.assertTrue(refreshed["autotune"]["enabled"])
-        self.assertEqual(refreshed["min_score"], 42)
+        self.assertEqual(refreshed["autotune"]["min_reliability"], 42)
         self.assertEqual(refreshed["autotune"]["min_hold_seconds"], 30)
-        self.assertEqual(refreshed["autotune"]["min_score_delta"], 3)
+        self.assertEqual(refreshed["autotune"]["min_reliability_delta"], 3)
 
     def test_post_autotune_persists_settings_to_database(self):
         status, data = self._post_json(
             "/api/autotune",
-            {"enabled": True, "hold": False, "min_score": 44, "min_hold_seconds": 33, "min_score_delta": 6},
+            {"enabled": True, "hold": False, "min_reliability": 44, "min_hold_seconds": 33, "min_reliability_delta": 6},
         )
         self.assertEqual(status, 200)
         saved = self.app_state.db.load_autotune_preferences()
         self.assertEqual(saved["enabled"], True)
         self.assertEqual(saved["hold"], False)
         self.assertEqual(saved["min_hold_seconds"], 33.0)
-        self.assertEqual(saved["min_score_delta"], 6.0)
-        self.assertEqual(saved["min_score"], 44)
+        self.assertEqual(saved["min_reliability_delta"], 6.0)
+        self.assertEqual(saved["min_reliability"], 44)
 
         status, data = self._post_json("/api/autotune", {"hold": True})
         self.assertEqual(status, 200)
@@ -799,13 +643,16 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         # payloadu (enabled/hold jsou vzájemně výlučné), ne jen odeslaná pole.
         self.assertEqual(saved["enabled"], False)
         self.assertEqual(saved["hold"], True)
-        self.assertEqual(saved["min_score"], 44)
+        self.assertEqual(saved["min_reliability"], 44)
 
     def test_post_filters_persists_exclude_worked_qsos_preference_to_database(self):
         original_checker = self.app_state.log4om_checker
         original_filter = self.app_state.log4om_filter_enabled
         try:
-            self.app_state.log4om_checker = object()
+            self.app_state.log4om_checker = mock.Mock()
+            self.app_state.log4om_checker.check.return_value = QSOVerificationResult(
+                QSOVerificationStatus.NO_MATCH, "ověřená neshoda"
+            )
 
             status, _ = self._post_json("/api/filters", {"exclude_worked_qsos": True})
             self.assertEqual(status, 200)
@@ -842,8 +689,9 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         self.assertTrue(data["autotune"]["hold"])
 
     def test_status_countdown_runs_only_during_autotune(self):
+        self.app_state.refresh_candidates()
         self.app_state.current_rig_state = RigState(
-            freq_hz=14_195_000, mode="SSB", tuned_at=900.0, callsign="DX1AA", score=50,
+            freq_hz=14_195_000, mode="SSB", tuned_at=900.0, callsign="JA1XYZ",
         )
         self.app_state.config.autotune.min_hold_seconds = 120.0
         self._post_json("/api/autotune", {"enabled": True, "hold": False})
@@ -867,14 +715,14 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
     def test_explicit_hold_via_api_without_manual_tune_never_auto_resumes_autotune(self):
         """HOLD zapnutý explicitně přes POST /api/autotune (bez ručního
         NALADIT) nesmí AUTO TUNE nikdy sám znovu aktivovat -- ani po
-        dlouhé době, ani když by min_hold_seconds/min_score_delta jinak
+        dlouhé době, ani když by min_hold_seconds/min_reliability_delta jinak
         přeladění dovolily. Pokrývá jinou cestu než ruční NALADIT (viz
         tests/test_manual_tune.py), konkrétně explicitní zapnutí HOLD
         operátorem přes formulář/GUI bez výběru kandidáta."""
         self.app_state.refresh_candidates()
         self.app_state.config.autotune.min_hold_seconds = 10.0
-        self.app_state.config.autotune.min_score_delta = 0
-        self.app_state.autotune_engine.min_score = 0
+        self.app_state.config.autotune.min_reliability_delta = 0
+        self.app_state.config.autotune.min_reliability = 0
 
         status, data = self._post_json("/api/autotune", {"enabled": False, "hold": True})
         self.assertEqual(status, 200)
@@ -885,7 +733,7 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         for elapsed in (0.0, 60.0, 3600.0, 86_400.0):
             decision = self.app_state.run_autotune_cycle(now=base_now + elapsed)
             self.assertEqual(decision.action, "NONE")
-            self.assertEqual(decision.reason, "AUTO TUNE je vypnuté")
+            self.assertIn("HOLD režim je aktivní", decision.reason)
             self.assertFalse(self.app_state.config.autotune.enabled)
             self.assertTrue(self.app_state.config.autotune.hold)
 
@@ -945,8 +793,8 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
             self.app_state.config.autotune.enabled,
             self.app_state.config.autotune.hold,
             self.app_state.config.autotune.min_hold_seconds,
-            self.app_state.config.autotune.min_score_delta,
-            self.app_state.autotune_engine.min_score,
+            self.app_state.config.autotune.min_reliability_delta,
+            self.app_state.config.autotune.min_reliability,
         )
         try:
             self.app_state.log4om_checker = checker
@@ -972,8 +820,8 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
                     self.app_state.config.autotune.enabled,
                     self.app_state.config.autotune.hold,
                     self.app_state.config.autotune.min_hold_seconds,
-                    self.app_state.config.autotune.min_score_delta,
-                    self.app_state.autotune_engine.min_score,
+                    self.app_state.config.autotune.min_reliability_delta,
+                    self.app_state.config.autotune.min_reliability,
                 ),
             )
         finally:
@@ -994,6 +842,30 @@ if (JSON.stringify(results) !== JSON.stringify(expected)) {
         finally:
             self._post_json("/api/filters", {"bands": original_bands, "modes": original_modes})
 
+    def test_filter_save_failure_rolls_back_and_leaves_active_filters_unchanged(self):
+        state = self.app_state
+        db = state.db
+        original = db.load_filter_preferences()
+        bands, modes = state.config.bands, state.config.modes
+        db._conn.execute("""
+            CREATE TEMP TRIGGER reject_worked_setting
+            BEFORE INSERT ON log4om_filter_preference
+            BEGIN SELECT RAISE(ABORT, 'cannot write preference'); END
+        """)
+        try:
+            with self.assertLogs("station_agent.web.server", level="ERROR"):
+                with self.assertRaises(urllib.error.HTTPError) as raised:
+                    self._post_json("/api/filters", {
+                        "bands": [], "modes": [], "exclude_worked_qsos": True,
+                    })
+            with raised.exception as response:
+                self.assertEqual(response.code, 500)
+                self.assertEqual(json.load(response)["error"], "Filtry se nepodařilo uložit.")
+            self.assertEqual((state.config.bands, state.config.modes), (bands, modes))
+            self.assertEqual(db.load_filter_preferences(), original)
+        finally:
+            db._conn.execute("DROP TRIGGER reject_worked_setting")
+
 
 class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
     """Regrese: praktický test GUI odhalil, že AUTO TUNE naladil ZS6DEF na
@@ -1003,18 +875,7 @@ class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
     postavené nad výchozí (neomezenou) sadou módů/pásem z configu."""
 
     def setUp(self):
-        # Tenhle test ověřuje routing filtrů do AUTO TUNE, ne scoring
-        # matematiku -- propagation faktor (viz scoring.py) záměrně
-        # odměňuje stanice na aktuálně "rušnějším" pásmu, což by s
-        # DEFAULT_WEIGHTS mohlo náhodně přeřadit pořadí mock kandidátů podle
-        # toho, kolik jich zrovna sdílí pásmo (viz spotters/band_activity).
-        # Proto tu používáme scoring config s propagation váhou 0 (přesunutou
-        # do signal), aby test zůstal deterministický vůči SNR mock dat a
-        # dál skutečně reprodukoval nahlášený filter-routing bug.
-        weights = dict(DEFAULT_WEIGHTS)
-        weights["signal"] += weights.pop("propagation", 0)
-        scoring_cfg = ScoringConfig(weights=weights, spot_max_age_minutes=15)
-        self.app_state = build_test_app_state(scoring_cfg=scoring_cfg)
+        self.app_state = build_test_app_state()
         self.server = create_server(self.app_state)
         self.base_url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -1037,8 +898,146 @@ class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
     def _enable_autotune(self):
         self._post_json(
             "/api/autotune",
-            {"enabled": True, "hold": False, "min_score": 0, "min_hold_seconds": 0, "min_score_delta": 0},
+            {"enabled": True, "hold": False, "min_reliability": 0, "min_hold_seconds": 0, "min_reliability_delta": 0},
         )
+
+    def _get_status(self):
+        with urllib.request.urlopen(f"{self.base_url}/api/status", timeout=5) as response:
+            return json.load(response)
+
+    def test_runtime_tuning_settings_apply_immediately_and_restore_on_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "station.sqlite3")
+            with Database(path) as db, mock.patch.object(self.app_state, "db", db):
+                now = time.time()
+                with mock.patch.object(server_module.time, "time", return_value=now):
+                    cfg = {"enabled": True, "hold": False, "min_hold_seconds": 120,
+                           "min_reliability_delta": 8, "min_reliability": 90}
+                    before = self._get_status()
+                    self._post_json("/api/filters", {"bands": ["20m"], "modes": ["SSB"]})
+                    _, data = self._post_json("/api/autotune", dict(cfg, min_reliability=100))
+                    self.assertIn("minimální Reliability 100 %", data["autotune_block_reason"])
+                    self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+                    _, data = self._post_json("/api/autotune", cfg)
+                    self.assertIsNone(data["autotune_block_reason"])
+                    self._post_json("/api/filters", {"bands": before["bands"], "modes": before["modes"]})
+                    _, data = self._post_json("/api/tune", {
+                        "callsign": "JA1XYZ", "freq_hz": 14_195_000, "mode": "SSB",
+                    })
+                    self.assertTrue(data["autotune"]["hold"])
+                    self.assertIn("HOLD", data["autotune_block_reason"])
+                    _, data = self._post_json("/api/autotune", {"enabled": True})
+                    self.assertIn("doba držení", data["autotune_block_reason"])
+                    self.assertEqual(data["autotune"]["autotune_remaining_seconds"], 120)
+                    _, data = self._post_json("/api/autotune", {"min_hold_seconds": 0})
+                    self.assertIn("rozdíl Reliability 5 p. b.", data["autotune_block_reason"])
+                    self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+                    _, data = self._post_json("/api/autotune", {"min_reliability_delta": 5})
+                    self.assertIsNone(data["autotune_block_reason"])
+                    self.assertEqual(self.app_state.run_autotune_cycle().candidate.callsign, "ZS6DEF")
+
+                    _, data = self._post_json("/api/autotune", {"enabled": False})
+                    self.assertEqual(data["autotune_block_reason"], "AUTO TUNE je vypnuté")
+                    saved = dict(cfg, enabled=False, hold=True, min_hold_seconds=0,
+                                 min_reliability_delta=5, min_reliability=100)
+                    _, data = self._post_json("/api/autotune", saved)
+                    self.assertEqual(db.load_autotune_preferences(), saved)
+            restarted = build_app_state(AppConfig(database=DatabaseConfig(path=path)))
+            try:
+                self.assertEqual(vars(restarted.config.autotune), saved)
+                restarted.source = FixtureGridSource()
+                restarted.refresh_candidates()
+                self.assertIn("HOLD", restarted.run_autotune_cycle().reason)
+                self.assertEqual(restarted.rig.set_frequency_calls, [])
+            finally:
+                restarted.rig.close()
+                restarted.db.close()
+
+    def test_status_distinguishes_disappeared_spot_and_unavailable_cluster(self):
+        self._enable_autotune()
+        tuned = self.app_state.run_autotune_cycle().candidate
+        source = mock.Mock(name="cluster")
+        source.name = "log4om"
+        self.app_state.source = source
+        source.fetch.return_value = GridSnapshot(status="error", error="Log4OM2 neběží.")
+        self.app_state.refresh_candidates()
+        status = self._get_status()
+        self.assertEqual(status["rig"]["callsign"], tuned.callsign)
+        self.assertEqual(status["rig"]["freq_hz"], tuned.freq_hz)
+        self.assertEqual(status["rig"]["spot_status"], "unavailable")
+        self.assertIsNone(status["rig"]["reliability_pct"])
+        self.assertEqual(status["autotune_block_reason"], "Log4OM2 neběží.")
+
+        source.fetch.return_value = GridSnapshot(status="ok")
+        self.app_state.refresh_candidates()
+        status = self._get_status()
+        self.assertEqual(status["rig"]["spot_status"], "missing")
+        self.assertIsNone(status["rig"]["reliability_pct"])
+        self.assertIn("tabulka clusteru Log4OM2 je prázdná", status["autotune_block_reason"])
+        self.assertEqual(self.app_state.rig.set_frequency_calls, [tuned.freq_hz])
+
+    @unittest.skipUnless(shutil.which("node"), "test vykreslení vyžaduje Node.js")
+    def test_gui_labels_unavailable_or_missing_spot_and_disables_qso_action(self):
+        with urllib.request.urlopen(f"{self.base_url}/app.js", timeout=5) as response:
+            javascript = response.read().decode("utf-8")
+        functions = (
+            ("tunedCandidate", "buildFilterCheckboxes"),
+            ("renderQsoAction", "renderFilterSummary"),
+            ("renderRigStatus", "fmtObservedAge"),
+        )
+        script = "\n".join(
+            javascript[javascript.index(f"function {start}("):javascript.index(f"function {end}(")]
+            for start, end in functions
+        )
+        script += """
+const assert = require("node:assert/strict");
+const elements = {"rig-status": {}, "qso-button": {}, "qso-target": {}};
+const document = {getElementById: id => elements[id]};
+const MODE_LABELS = {SSB: "SSB"};
+const candidate = {callsign: "OK1ABC", freq_hz: 14195000, mode: "SSB", band: "20m",
+                   country: "Česko", bearing_deg: 120};
+const state = {candidates: [candidate], modes: new Set(["SSB"]), bands: new Set(["20m"]),
+               tunePending: false, qsoPending: false};
+for (const [spot_status, label] of [
+  ["visible", "Česko"],
+  ["hidden", "spot je skrytý v seznamu"],
+  ["missing", "spot chybí nebo vypršel"],
+  ["unavailable", "spot nelze ověřit"],
+]) {
+  renderRigStatus({rig: {...candidate, spot_status}});
+  assert.ok(elements["rig-status"].innerHTML.includes("14.195 MHz · SSB · OK1ABC"));
+  assert.ok(elements["rig-status"].innerHTML.includes(label));
+  assert.equal(elements["qso-button"].disabled, spot_status !== "visible");
+}
+"""
+        result = subprocess.run(
+            ["node", "-"], input=script, encoding="utf-8", capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_or_unsaved_settings_do_not_change_running_config(self):
+        self._enable_autotune()
+        original = self._get_status()["autotune"]
+        saved = self.app_state.db.load_autotune_preferences()
+        for key, bad_value in (
+            ("hold", "false"), ("min_reliability", 101), ("min_reliability", 50.5),
+            ("min_hold_seconds", None), ("min_reliability_delta", -1),
+        ):
+            with self.subTest(key=key, value=bad_value):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self._post_json("/api/autotune", {"enabled": False, key: bad_value})
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+                self.assertEqual(self._get_status()["autotune"], original)
+        with mock.patch.object(self.app_state.db, "save_autotune_preferences",
+                               side_effect=sqlite3.OperationalError("write failed")):
+            with self.assertLogs("station_agent.web.server", level="ERROR"):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self._post_json("/api/autotune", {"enabled": False, "min_reliability": 100})
+            self.assertEqual(error.exception.code, 500)
+            error.exception.close()
+        self.assertEqual(self._get_status()["autotune"], original)
+        self.assertEqual(self.app_state.db.load_autotune_preferences(), saved)
 
     def test_zs6def_cw_wins_unfiltered_but_must_not_be_picked_when_cw_and_40m_disabled(self):
         # Nejprve ověříme, že mock ZS6DEF/7.030 CW má skutečně nejvyšší
@@ -1053,7 +1052,7 @@ class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
         self._enable_autotune()
         # GUI: SSB, FT8, RTTY, PSK31, PSK63, Other Digital zapnuté, CW vypnuté;
         # 20m/17m/15m/12m/10m zapnuté, 40m vypnuté.
-        status, _ = self._post_json(
+        status, data = self._post_json(
             "/api/filters",
             {
                 "modes": ["SSB", "FT8", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"],
@@ -1067,41 +1066,59 @@ class AutoTuneRespectsGuiFiltersTests(unittest.TestCase):
         self.assertTrue(all(c.band != "40m" for c in candidates))
         self.assertFalse(any(c.callsign == "ZS6DEF" for c in candidates))
 
-        decision = self.app_state.run_autotune_cycle()
-        self.assertEqual(decision.action, "TUNE")
-        self.assertIsNotNone(decision.candidate)
-        self.assertNotEqual(decision.candidate.callsign, "ZS6DEF")
-        self.assertNotEqual(decision.candidate.mode, "CW")
-        self.assertNotEqual(decision.candidate.band, "40m")
-        self.assertEqual(self.app_state.rig.get_mode(), decision.candidate.mode)
-        self.assertNotEqual(self.app_state.rig.get_mode(), "CW")
+        self.assertEqual(data["last_decision"]["action"], "TUNE")
+        self.assertEqual(data["rig"]["callsign"], "JA1XYZ")
+        self.assertEqual(self.app_state.rig.get_mode(), "SSB")
 
-    def test_filter_change_takes_effect_at_runtime(self):
+    def test_ssb_filter_immediately_retunes_from_ft8_100_to_ssb_99(self):
+        now = time.time()
+        ft8 = Candidate("VK3ABC", 14_074_000, "FT8", "20m", now, reliability_pct=100)
+        ssb = Candidate("JA1XYZ", 14_195_000, "SSB", "20m", now, reliability_pct=99)
+        with mock.patch.object(self.app_state.source, "fetch", return_value=GridSnapshot(
+            (ft8, ssb), status="ok",
+        )) as fetch, mock.patch.object(server_module.time, "time", return_value=now):
+            self.app_state.refresh_candidates()
+            self._post_json("/api/autotune", {
+                "enabled": True, "min_reliability": 99,
+                "min_hold_seconds": 120, "min_reliability_delta": 8,
+            })
+            self.assertEqual(self.app_state.run_autotune_cycle().candidate, ft8)
+            self.assertEqual(self._get_status()["autotune"]["autotune_remaining_seconds"], 120)
+
+            # Hamlib hlásí FT8 jako obecný datový mód.
+            with mock.patch.object(self.app_state.rig, "get_mode", return_value="OTHER_DIGITAL"):
+                self.assertEqual(self.app_state.run_autotune_cycle().action, "NONE")
+                status, data = self._post_json("/api/filters", {"modes": ["SSB"]})
+            fetch.assert_called_once()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(data["last_decision"]["action"], "TUNE")
+        self.assertEqual(data["rig"]["callsign"], ssb.callsign)
+        self.assertIn("naladěná stanice neodpovídá filtru", data["last_decision"]["reason"])
+        self.assertEqual(self.app_state.rig.set_frequency_calls, [ft8.freq_hz, ssb.freq_hz])
+        self.assertEqual(self.app_state.rig.set_mode_calls, ["FT8", "SSB"])
+
+    def test_filter_change_respects_tuning_blocks(self):
         self._enable_autotune()
-
-        # 1) Se všemi módy/pásmy povolenými AUTO TUNE naladí ZS6DEF (CW, 40m).
-        self.app_state.refresh_candidates()
-        first_decision = self.app_state.run_autotune_cycle()
-        self.assertEqual(first_decision.action, "TUNE")
-        self.assertEqual(first_decision.candidate.callsign, "ZS6DEF")
-
-        # 2) Za běhu (bez restartu) uživatel v GUI vypne CW a 40m.
-        self._post_json(
-            "/api/filters",
-            {
-                "modes": ["SSB", "FT8", "RTTY", "PSK31", "PSK63", "OTHER_DIGITAL"],
-                "bands": ["20m", "17m", "15m", "12m", "10m"],
-            },
-        )
-
-        candidates = self.app_state.refresh_candidates()
-        self.assertFalse(any(c.callsign == "ZS6DEF" for c in candidates))
-
-        second_decision = self.app_state.run_autotune_cycle()
-        self.assertEqual(second_decision.action, "TUNE")
-        self.assertNotEqual(second_decision.candidate.callsign, "ZS6DEF")
-        self.assertNotEqual(second_decision.candidate.mode, "CW")
-        self.assertNotEqual(second_decision.candidate.band, "40m")
+        cw = self.app_state.run_autotune_cycle().candidate
+        original = self.app_state.grid
+        cfg = self.app_state.config.autotune
+        for enabled, hold, grid, reason in (
+            (True, True, original, "HOLD"),
+            (False, False, original, "AUTO TUNE je vypnuté"),
+            (True, False, GridSnapshot(status="paused"), "čtení je pozastavené"),
+            (True, False, GridSnapshot(original.candidates, status="ok", entry="OK1ABC"), "rozepsané spojení"),
+            (True, False, GridSnapshot(status="error", error="Čtení selhalo."), "Čtení selhalo."),
+        ):
+            with self.subTest(reason=reason):
+                cfg.enabled, cfg.hold = enabled, hold
+                with mock.patch.object(self.app_state.source, "fetch", return_value=grid):
+                    self.app_state.refresh_candidates()
+                self.app_state.config.modes = ["CW", "SSB"]
+                _, data = self._post_json("/api/filters", {"modes": ["SSB"]})
+                self.assertIn(reason, data["autotune_block_reason"])
+                self.assertEqual(data["rig"]["callsign"], cw.callsign)
+                self.assertEqual(self.app_state.rig.set_frequency_calls, [cw.freq_hz])
 
 
 class _RaisingWfile:
@@ -1210,32 +1227,16 @@ class AbruptSocketDisconnectIntegrationTests(unittest.TestCase):
 class ShutdownEndpointTests(unittest.TestCase):
     """POST /api/shutdown je tlačítko "Ukončit" v GUI (DoD): musí v tomto
     pořadí zastavit polling, zastavit web server, uzavřít spojení a teprve
-    pak vyčistit obsah databáze -- soubor a schéma zůstávají zachované,
-    mažou se jen řádky (viz Database.clear_all_data)."""
+    pak vyčistit provozní data a zachovat předvolby."""
 
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
         self.db_path = str(Path(self.tmpdir.name) / "station_agent.sqlite3")
 
-        config = AppConfig()
-        config.web = WebConfig(host="127.0.0.1", port=0)
-        db = Database(self.db_path)
-        rig = MockRig()
-        scoring_cfg = ScoringConfig(weights=dict(DEFAULT_WEIGHTS), spot_max_age_minutes=15)
-        aggregator = Aggregator([MockAdapter()], db, scoring_cfg, qth_latlon=(50.0755, 14.4378))
-        self.app_state = AppState(config, db, rig, aggregator)
-        self.app_state.refresh_candidates()  # naplní tabulku spots reálnými řádky
-
-        # Zaseje i zbylé DATA_TABLES (AUTO TUNE log, band-opening a QSO
-        # historii, worked-DXCC cache, uložené GUI filtry), aby test ověřil
-        # skutečné smazání starých záznamů přes shutdown endpoint, ne jen
-        # to, že tabulky byly prázdné už předtím (viz DoD -- "nezůstanou
-        # staré spoty, AUTO TUNE log, band-opening historie, QSO historie
-        # ani jiné aplikační záznamy").
-        db.mark_worked("Czech Republic")
-        db.log_autotune("OK1ABC", 14_195_000, "SSB", 82, "test reason")
-        db.log_band_opening("20m", 6)
+        self.app_state = build_test_app_state(db_path=self.db_path)
+        db = self.app_state.db
+        db.log_autotune("OK1ABC", 14_195_000, "SSB", "test reason")
         db.log_qso("OK1ABC", 14_195_000, "SSB", "20m")
         db.save_filter_preferences(["20m"], ["SSB"])
         db.save_autotune_preferences(True, False, 30.0, 5.0, 50)
@@ -1260,10 +1261,10 @@ class ShutdownEndpointTests(unittest.TestCase):
     def test_shutdown_stops_polling_and_server_then_clears_database_content(self):
         check_conn = sqlite3.connect(self.db_path)
         try:
-            spots_before = check_conn.execute("SELECT COUNT(*) FROM spots").fetchone()[0]
+            qsos_before = check_conn.execute("SELECT COUNT(*) FROM qso_history").fetchone()[0]
         finally:
             check_conn.close()
-        self.assertGreater(spots_before, 0)
+        self.assertGreater(qsos_before, 0)
 
         req = urllib.request.Request(
             f"http://{self.host}:{self.port}/api/shutdown", data=b"{}", method="POST",
@@ -1279,11 +1280,12 @@ class ShutdownEndpointTests(unittest.TestCase):
         self.assertTrue(self._wait_until(lambda: not self.thread.is_alive()))
 
         def _original_connection_closed() -> bool:
-            try:
-                self.app_state.db._conn.execute("SELECT 1")
-                return False
-            except sqlite3.ProgrammingError:
-                return True
+            with self.app_state.lock:
+                try:
+                    self.app_state.db._conn.execute("SELECT 1")
+                    return False
+                except sqlite3.ProgrammingError:
+                    return True
 
         # Čeká, až _perform_shutdown skutečně zavolá db.close() -- ne jen na
         # to, že data jsou vyčištěná (commit by mohl proběhnout dřív, než
@@ -1293,7 +1295,7 @@ class ShutdownEndpointTests(unittest.TestCase):
 
         check_conn = sqlite3.connect(self.db_path)
         try:
-            for table in Database.DATA_TABLES:
+            for table in Database.RUNTIME_DATA_TABLES:
                 count = check_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 self.assertEqual(count, 0, table)
             # Soubor a schéma zůstávají zachované -- žádná tabulka nezmizela.
@@ -1305,6 +1307,13 @@ class ShutdownEndpointTests(unittest.TestCase):
             check_conn.close()
         for table in Database.DATA_TABLES:
             self.assertIn(table, tables)
+        with Database(self.db_path) as db:
+            self.assertEqual(db.load_filter_preferences(), (["20m"], ["SSB"]))
+            self.assertEqual(db.load_autotune_preferences(), {
+                "enabled": True, "hold": False, "min_hold_seconds": 30.0,
+                "min_reliability_delta": 5.0, "min_reliability": 50,
+            })
+            self.assertIs(db.load_exclude_worked_qsos_preference(), True)
 
         # DoD: čištění při ukončení smí smazat jen řádky v DB, nikdy config
         # ani zdrojový kód -- tmpdir obsahuje výhradně databázový soubor a

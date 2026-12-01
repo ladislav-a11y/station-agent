@@ -10,9 +10,12 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sqlite3
+import socket
 import sys
 import threading
 import time
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
@@ -49,7 +52,7 @@ def _is_benign_disconnect(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and getattr(exc, "winerror", None) in _BENIGN_DISCONNECT_WINERRORS
 
 
-def _autotune_remaining_seconds(app_state: AppState) -> float | None:
+def _autotune_remaining_seconds(app_state: AppState, now: float, has_current_spot: bool) -> float | None:
     """Kolik sekund AUTO TUNE ještě musí držet aktuální stanici.
 
     ``min_hold_seconds`` je prodleva mezi automatickými přeladěními, nikoli
@@ -57,14 +60,34 @@ def _autotune_remaining_seconds(app_state: AppState) -> float | None:
     """
     cfg = app_state.config.autotune
     state = app_state.current_rig_state
-    if not cfg.enabled or cfg.hold or state is None:
+    if not cfg.enabled or cfg.hold or state is None or not has_current_spot:
         return None
-    return round(max(0.0, cfg.min_hold_seconds - (time.time() - state.tuned_at)), 1)
+    if not app_state.current_station_matches_filters():
+        return None
+    return round(max(0.0, cfg.min_hold_seconds - max(0.0, now - state.tuned_at)), 1)
 
 
 def _build_status(app_state: AppState) -> dict:
     cfg = app_state.config
     with app_state.lock:
+        now = time.time()
+        rig = rig_state_to_dict(app_state.current_rig_state)
+        current_spot = app_state.current_cluster_candidate(now)
+        if rig is not None and rig["callsign"] is not None:
+            if app_state.grid.status not in ("ok", "paused"):
+                spot_status = "unavailable"
+            elif current_spot is None:
+                spot_status = "missing"
+            elif any(
+                (c.callsign, c.freq_hz, c.mode) == (current_spot.callsign, current_spot.freq_hz, current_spot.mode)
+                for c in app_state.visible_candidates(now)
+            ):
+                spot_status = "visible"
+            else:
+                spot_status = "hidden"
+            rig["spot_status"] = spot_status
+            rig["reliability_pct"] = current_spot.reliability_pct if current_spot else None
+        decision = app_state.evaluate_autotune(now)
         propagation = app_state.propagation.context if app_state.propagation else None
         propagation_verified = bool(
             propagation is not None
@@ -76,19 +99,20 @@ def _build_status(app_state: AppState) -> dict:
         )
         log4om_result = app_state.log4om_verification
         return {
-            "rig": rig_state_to_dict(app_state.current_rig_state),
+            "rig": rig,
             "autotune": {
                 "enabled": cfg.autotune.enabled,
                 "hold": cfg.autotune.hold,
                 # Zachování API klíče pro starší klienty; HOLD nemá časový limit.
                 "hold_remaining_seconds": None,
-                "autotune_remaining_seconds": _autotune_remaining_seconds(app_state),
+                "autotune_remaining_seconds": _autotune_remaining_seconds(app_state, now, current_spot is not None),
                 "min_hold_seconds": cfg.autotune.min_hold_seconds,
-                "min_score_delta": cfg.autotune.min_score_delta,
+                "min_reliability": cfg.autotune.min_reliability,
+                "min_reliability_delta": cfg.autotune.min_reliability_delta,
             },
-            "min_score": cfg.scoring.min_score,
             "bands": cfg.bands,
             "modes": cfg.modes,
+            "band_opening": asdict(app_state.band_opening.summarize(now, cfg.modes)),
             "rig_mode": cfg.rig.mode,
             "propagation": {
                 "verified": propagation_verified,
@@ -96,11 +120,9 @@ def _build_status(app_state: AppState) -> dict:
                 "error": propagation_error,
                 "kp": propagation.kp if propagation else None,
                 "solar_flux": propagation.solar_flux if propagation else None,
+                "solar_wind_speed_km_s": propagation.solar_wind_speed_km_s if propagation else None,
                 "observed_at": propagation.observed_at if propagation else None,
                 "source": propagation.source if propagation else None,
-                "qth_locator": propagation.qth_locator if propagation else None,
-                "band_quality": propagation.band_quality if propagation else {},
-                "explanation": propagation.explanation if propagation else None,
             },
             "log4om_verification": {
                 "configured": app_state.log4om_checker is not None,
@@ -115,7 +137,12 @@ def _build_status(app_state: AppState) -> dict:
                 "autotune_blocked": False,
             },
             "last_decision": decision_to_dict(app_state.last_decision),
-            "sources": app_state.aggregator.source_status(),
+            "autotune_block_reason": decision.reason if decision.action == "NONE" else None,
+            "sources": [{
+                "name": app_state.source.name,
+                "status": app_state.grid.status,
+                "last_error": app_state.grid.error,
+            }],
             "presets": [
                 {"key": key, "label": preset.label, "bands": preset.bands, "modes": preset.modes}
                 for key, preset in cfg.presets.items()
@@ -129,7 +156,7 @@ def _perform_shutdown(
     """Bezpečné ukončení vyžádané tlačítkem "Ukončit" v GUI.
 
     Pořadí je závazné (viz DoD): nejdřív zastavit polling a webový server,
-    pak uzavřít spojení (agregátor živých zdrojů, rig) a teprve pak vyčistit
+    pak uzavřít spojení s přijímačem a teprve pak vyčistit
     obsah databáze -- v tomto pořadí nemůže žádný souběžný poll ani HTTP
     request zapsat do DB uprostřed čištění. Běží v samostatném vlákně (viz
     volání níže v do_POST), aby handler mohl klientovi nejdřív odeslat
@@ -148,15 +175,11 @@ def _perform_shutdown(
         logger.exception("Zastavení web serveru při ukončení selhalo")
     with app_state.lock:
         try:
-            app_state.aggregator.close()
-        except Exception:
-            logger.exception("Uzavření zdrojů při ukončení selhalo")
-        try:
             app_state.rig.close()
         except Exception:
             logger.exception("Uzavření spojení s riggem při ukončení selhalo")
         try:
-            app_state.db.clear_all_data()
+            app_state.db.clear_runtime_data()
         except RuntimeError:
             logger.exception("Vyčištění databáze při ukončení selhalo")
         finally:
@@ -219,10 +242,10 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
             path = urlparse(self.path).path
             if path == "/":
                 self._send_static("index.html")
-            elif path in ("/app.js", "/autotune_controls.js", "/selected_score.js", "/style.css"):
+            elif path in ("/app.js", "/autotune_controls.js", "/style.css"):
                 self._send_static(path.lstrip("/"))
             elif path == "/api/candidates":
-                candidates = app_state.refresh_candidates()
+                candidates = app_state.visible_candidates()
                 self._send_json(
                     {"candidates": [candidate_to_dict(c) for c in candidates]}
                 )
@@ -239,27 +262,9 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                                 "callsign": row["callsign"],
                                 "freq_hz": row["freq_hz"],
                                 "mode": row["mode"],
-                                "score": row["score"],
                                 "reason": row["reason"],
                             }
                             for row in rows
-                        ]
-                    }
-                )
-            elif path == "/api/notifications":
-                with app_state.lock:
-                    events = list(app_state.band_opening_tracker.events)
-                self._send_json(
-                    {
-                        "band_openings": [
-                            {
-                                "ts": event.ts, "band": event.band,
-                                "station_count": event.station_count,
-                                "station_count_change": event.station_count_change,
-                                "threshold": event.threshold,
-                                "reason": event.reason,
-                            }
-                            for event in reversed(events)
                         ]
                     }
                 )
@@ -291,12 +296,16 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                 # Odpověď se posílá hned, ať klient dostane potvrzení dřív,
                 # než se server sám zastaví -- viz _perform_shutdown výše.
                 self._send_json({"ok": True, "message": "Station Agent se ukončuje"})
-                threading.Thread(
-                    target=_perform_shutdown,
-                    args=(app_state, polling_loop, self.server),
-                    name="station-agent-shutdown",
-                    daemon=True,
-                ).start()
+                with app_state.lock:
+                    if getattr(self.server, "shutdown_thread", None) is None:
+                        thread = threading.Thread(
+                            target=_perform_shutdown,
+                            args=(app_state, polling_loop, self.server),
+                            name="station-agent-shutdown",
+                            daemon=True,
+                        )
+                        self.server.shutdown_thread = thread
+                        thread.start()
                 return
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(length) if length else b"{}"
@@ -315,7 +324,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                 valid = (
                     isinstance(callsign, str) and bool(callsign.strip())
                     and isinstance(freq_hz, (int, float)) and not isinstance(freq_hz, bool)
-                    and math.isfinite(freq_hz) and freq_hz > 0
+                    and math.isfinite(freq_hz) and math.isfinite(freq_hz) and freq_hz > 0
                     and isinstance(mode, str) and mode in SUPPORTED_MODES
                     and isinstance(band, str) and band in SUPPORTED_BANDS
                     and isinstance(note, str) and len(note) <= 500
@@ -325,7 +334,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                     return
                 with app_state.lock:
                     candidate = next(
-                        (c for c in app_state.latest_candidates
+                        (c for c in app_state.visible_candidates()
                          if c.callsign == callsign.strip().upper()
                          and c.freq_hz == int(freq_hz) and c.mode == mode and c.band == band),
                         None,
@@ -365,7 +374,7 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                     and callsign.strip() != ""
                     and isinstance(freq_hz, (int, float))
                     and not isinstance(freq_hz, bool)
-                    and freq_hz > 0
+                    and math.isfinite(freq_hz) and freq_hz > 0
                     and isinstance(mode, str)
                     and mode.strip() != ""
                 )
@@ -375,72 +384,95 @@ def _make_handler(app_state: AppState, polling_loop: PollingLoop | None = None):
                         status=400,
                     )
                     return
-                try:
-                    app_state.manual_tune(callsign, int(freq_hz), mode)
-                except Exception as exc:  # rigctld/hardware chyba
-                    logger.exception("Ruční naladění (NALADIT) selhalo")
+                with app_state.lock:
+                    status_code = 200
+                    error = None
+                    try:
+                        decision = app_state.manual_tune(callsign, int(freq_hz), mode)
+                        if decision.action != "TUNE":
+                            error = f"Naladění selhalo: {decision.reason}"
+                    except Exception:
+                        logger.exception("Ruční naladění selhalo")
+                        status_code = 502
+                        error = app_state.last_decision.reason
                     body = _build_status(app_state)
-                    body["error"] = str(exc)
-                    self._send_json(body, status=502)
-                    return
-                self._send_json(_build_status(app_state))
+                    if error:
+                        body["error"] = error
+                self._send_json(body, status=status_code)
                 return
 
             if path == "/api/autotune":
+                if not isinstance(payload, dict):
+                    self._send_json({"error": "Neplatné nastavení AUTO TUNE."}, status=400)
+                    return
+                updates = {}
+                for key in ("enabled", "hold"):
+                    if key in payload:
+                        if not isinstance(payload[key], bool):
+                            self._send_json({"error": f"Neplatná hodnota {key}."}, status=400)
+                            return
+                        updates[key] = payload[key]
+                for key in ("min_hold_seconds", "min_reliability_delta", "min_reliability"):
+                    if key not in payload:
+                        continue
+                    value = payload[key]
+                    valid = type(value) in (int, float) and 0 <= value <= sys.float_info.max
+                    if key == "min_reliability" and valid:
+                        valid = value <= 100 and int(value) == value
+                    if not valid:
+                        self._send_json({"error": f"Neplatná hodnota {key}."}, status=400)
+                        return
+                    updates[key] = int(value) if key == "min_reliability" else float(value)
                 with app_state.lock:
-                    cfg = app_state.autotune_engine.cfg
-                    # AUTO TUNE a HOLD jsou vzájemně výlučné (viz DoD) --
-                    # zapnutí jednoho vždy vypne druhý, ať přijdou v payloadu
-                    # v libovolném pořadí/kombinaci. Zpracujeme "enabled"
-                    # nejdřív, aby explicitní "hold": true v témže payloadu
-                    # (typicky odeslaném z GUI formuláře) mělo poslední
-                    # slovo, pokud by GUI omylem poslalo obě jako true.
-                    if "enabled" in payload:
-                        cfg.enabled = bool(payload["enabled"])
-                        if cfg.enabled:
-                            cfg.hold = False
-                    if "hold" in payload:
-                        cfg.hold = bool(payload["hold"])
-                        if cfg.hold:
-                            cfg.enabled = False
-                    if "min_hold_seconds" in payload:
-                        cfg.min_hold_seconds = float(payload["min_hold_seconds"])
-                    if "min_score_delta" in payload:
-                        cfg.min_score_delta = float(payload["min_score_delta"])
-                    if "min_score" in payload:
-                        app_state.autotune_engine.min_score = int(payload["min_score"])
-                        app_state.config.scoring.min_score = int(payload["min_score"])
-                    # Uloží aktuální (po aplikaci payloadu) efektivní stav, ne
-                    # jen odeslaný payload -- GUI formulář (viz app.js
-                    # updateAutotune) posílá i nezměněná pole, ale API tuto
-                    # volbu podporuje i pro partial payload, takže perzistence
-                    # musí vždy odrážet skutečně platnou konfiguraci po startu.
-                    app_state.db.save_autotune_preferences(
-                        cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_score_delta,
-                        app_state.autotune_engine.min_score,
-                    )
-            else:  # /api/filters -- GUI checkboxy pro povolené módy/pásma
+                    if updates.get("hold"):
+                        updates["enabled"] = False
+                    elif updates.get("enabled"):
+                        updates["hold"] = False
+                    cfg = replace(app_state.config.autotune, **updates)
+                    try:
+                        app_state.db.save_autotune_preferences(
+                            cfg.enabled, cfg.hold, cfg.min_hold_seconds, cfg.min_reliability_delta,
+                            cfg.min_reliability,
+                        )
+                    except sqlite3.Error:
+                        logger.exception("Uložení nastavení AUTO TUNE selhalo")
+                        self._send_json({"error": "Nastavení AUTO TUNE se nepodařilo uložit."}, status=500)
+                        return
+                    app_state.config.autotune = app_state.autotune_engine.cfg = cfg
+            else:  # /api/filters
+                if not isinstance(payload, dict) or any(
+                    key in payload and not isinstance(payload[key], list)
+                    for key in ("bands", "modes")
+                ):
+                    self._send_json({"error": "Neplatný výběr filtrů."}, status=400)
+                    return
                 with app_state.lock:
-                    if "bands" in payload:
-                        bands = [b for b in payload["bands"] if b in SUPPORTED_BANDS]
-                        app_state.config.bands = bands
-                    if "modes" in payload:
-                        modes = [m for m in payload["modes"] if m in SUPPORTED_MODES]
-                        app_state.config.modes = modes
+                    bands = [b for b in payload.get("bands", app_state.config.bands) if b in SUPPORTED_BANDS]
+                    modes = [m for m in payload.get("modes", app_state.config.modes) if m in SUPPORTED_MODES]
+                    exclude_worked = None
                     if "exclude_worked_qsos" in payload:
-                        # Přepínač ovládá výhradně kandidátní filtr. Nemění
-                        # žádnou konfiguraci AUTO TUNE a bez checkeru se
-                        # nemůže tvářit jako aktivní.
-                        app_state.log4om_filter_enabled = bool(
+                        exclude_worked = bool(
                             payload["exclude_worked_qsos"]
                         ) and app_state.log4om_checker is not None
-                        app_state.log4om_verification = None
-                        app_state.db.save_exclude_worked_qsos_preference(
-                            app_state.log4om_filter_enabled
+                    try:
+                        app_state.db.save_filter_preferences(
+                            bands, modes, exclude_worked_qsos=exclude_worked
                         )
-                    app_state.db.save_filter_preferences(
-                        app_state.config.bands, app_state.config.modes
-                    )
+                    except sqlite3.Error:
+                        logger.exception("Uložení filtrů selhalo")
+                        self._send_json({"error": "Filtry se nepodařilo uložit."}, status=500)
+                        return
+                    app_state.config.bands = bands
+                    app_state.config.modes = modes
+                    if exclude_worked is not None:
+                        app_state.log4om_filter_enabled = exclude_worked
+                        app_state.log4om_verification = None
+                    app_state.apply_candidate_filters()
+                    try:
+                        app_state.run_autotune_cycle()
+                    except Exception:
+                        # Filtry jsou uložené, výsledek ladění je dostupný ve stavu.
+                        logger.exception("AUTO TUNE po změně filtrů selhalo")
 
             self._send_json(_build_status(app_state))
 
@@ -451,6 +483,16 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     """Jako ``ThreadingHTTPServer``, ale benigní odpojení klienta (zavřená
     karta v prohlížeči apod.) nezaloguje jako dlouhý traceback -- viz
     ``_is_benign_disconnect`` a AGENTS.md/dod bod o WinError 10053."""
+
+    # Na Windows SO_REUSEADDR dovolí dvěma procesům poslouchat na stejném
+    # portu. Druhá instance by pak sama přelaďovala rádio a požadavky z GUI by
+    # chodily náhodně do jedné či druhé -- port se proto zabírá výlučně.
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def handle_error(self, request, client_address) -> None:
         exc = sys.exc_info()[1]
